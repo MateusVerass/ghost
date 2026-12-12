@@ -1,0 +1,270 @@
+//! Serviços systemd de usuário — tor dedicado + watchdog no boot.
+//!
+//! Unidades em ~/.config/systemd/user/ (sem root). Para subirem no boot sem
+//! login interativo: `loginctl enable-linger $USER`. O `ghost-tor.service`
+//! substitui o processo via `exec()` pelo `/usr/bin/tor`, para que o systemd
+//! gerencie sinais (`SIGTERM`) e `Restart=on-failure` diretamente.
+
+use std::fs;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+
+use crate::config;
+use crate::error::{GhostError, Result};
+
+const UNIT_TOR: &str = "ghost-tor.service";
+const UNIT_WD: &str = "ghost-watchdog.service";
+const SYS_UNIT_MAIN: &str = "ghost.service";
+const SYS_UNIT_WD: &str = "ghost-watchdog.service";
+const SYS_UNIT_DIR: &str = "/etc/systemd/system";
+
+fn unit_dir() -> Result<PathBuf> {
+    let d = dirs::config_dir()
+        .ok_or_else(|| GhostError::Config("sem diretório de config".into()))?
+        .join("systemd")
+        .join("user");
+    config::ensure_dir(&d)?;
+    Ok(d)
+}
+
+fn ghost_bin() -> Result<String> {
+    let exe = std::env::current_exe().map_err(GhostError::Io)?;
+    Ok(exe.to_string_lossy().to_string())
+}
+
+/// Escapa caminho para `ExecStart="..."` segundo a sintaxe do systemd.
+fn systemd_quote(s: &str) -> String {
+    let escaped = s
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    format!("\"{escaped}\"")
+}
+
+fn tor_unit(bin: &str) -> String {
+    let qbin = systemd_quote(bin);
+    format!(
+        "[Unit]\n\
+         Description=ghost — tor dedicado (profile default)\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={qbin} _tor-foreground\n\
+         Restart=on-failure\n\
+         RestartSec=5\n\
+         NoNewPrivileges=yes\n\
+         PrivateTmp=yes\n\
+         UMask=0077\n\
+         RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n\n\
+         [Install]\n\
+         WantedBy=default.target\n"
+    )
+}
+
+fn watchdog_unit(bin: &str) -> String {
+    let qbin = systemd_quote(bin);
+    // Não passa --keep-tor: o próprio systemd (Restart=on-failure em ghost-tor.service)
+    // reinicia o tor, evitando race de duas instâncias no boot.
+    format!(
+        "[Unit]\n\
+         Description=ghost — watchdog (monitoramento de bootstrap)\n\
+         After=ghost-tor.service\n\n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={qbin} watchdog --interval 10\n\
+         Restart=on-failure\n\
+         RestartSec=5\n\
+         NoNewPrivileges=yes\n\
+         PrivateTmp=yes\n\
+         UMask=0077\n\n\
+         [Install]\n\
+         WantedBy=default.target\n"
+    )
+}
+
+fn systemctl_bin() -> &'static str {
+    if Path::new("/usr/bin/systemctl").exists() {
+        "/usr/bin/systemctl"
+    } else if Path::new("/bin/systemctl").exists() {
+        "/bin/systemctl"
+    } else {
+        "systemctl"
+    }
+}
+
+fn systemctl(args: &[&str]) -> Result<String> {
+    let out = std::process::Command::new(systemctl_bin())
+        .args(["--user"])
+        .args(args)
+        .output()
+        .map_err(GhostError::Io)?;
+    if !out.status.success() {
+        return Err(GhostError::Other(format!(
+            "systemctl --user {} falhou: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn systemctl_sys(args: &[&str]) -> Result<String> {
+    let out = std::process::Command::new(systemctl_bin())
+        .args(args)
+        .output()
+        .map_err(GhostError::Io)?;
+    if !out.status.success() {
+        return Err(GhostError::Other(format!(
+            "systemctl {} falhou: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn system_main_unit(bin: &str, allow_lan: bool) -> String {
+    let qbin = systemd_quote(bin);
+    let lan = if allow_lan { " --allow-lan" } else { "" };
+    format!(
+        "[Unit]\n\
+         Description=ghost — VPN/túnel Tor transparente + kill switch no boot\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\n\
+         [Service]\n\
+         Type=oneshot\n\
+         RemainAfterExit=yes\n\
+         ExecStart={qbin} on{lan}\n\
+         ExecStop={qbin} off\n\n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    )
+}
+
+fn system_watchdog_unit(bin: &str) -> String {
+    let qbin = systemd_quote(bin);
+    format!(
+        "[Unit]\n\
+         Description=ghost — watchdog de sistema (rearma kill switch e relança Tor)\n\
+         After=ghost.service\n\
+         Requires=ghost.service\n\n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={qbin} watchdog --interval 5\n\
+         Restart=always\n\
+         RestartSec=3\n\n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    )
+}
+
+pub fn install(system: bool, allow_lan: bool) -> Result<()> {
+    if system {
+        if !crate::tor::daemon::is_root() {
+            return Err(GhostError::Privilege("service install --system".into()));
+        }
+        let dir = Path::new(SYS_UNIT_DIR);
+        let bin = ghost_bin()?;
+        fs::write(dir.join(SYS_UNIT_MAIN), system_main_unit(&bin, allow_lan)).map_err(GhostError::Io)?;
+        fs::write(dir.join(SYS_UNIT_WD), system_watchdog_unit(&bin)).map_err(GhostError::Io)?;
+        systemctl_sys(&["daemon-reload"])?;
+        systemctl_sys(&["enable", "--now", SYS_UNIT_MAIN])?;
+        systemctl_sys(&["enable", "--now", SYS_UNIT_WD])?;
+        println!("[+] serviços de SISTEMA instalados e ativos: {SYS_UNIT_MAIN}, {SYS_UNIT_WD}");
+        println!("[i] o túnel + kill switch + watchdog subirão automaticamente em todo boot");
+        println!("[i] logs: sudo journalctl -u {SYS_UNIT_MAIN} -u {SYS_UNIT_WD} -f");
+        return Ok(());
+    }
+    let dir = unit_dir()?;
+    let bin = ghost_bin()?;
+    fs::write(dir.join(UNIT_TOR), tor_unit(&bin)).map_err(GhostError::Io)?;
+    fs::write(dir.join(UNIT_WD), watchdog_unit(&bin)).map_err(GhostError::Io)?;
+    systemctl(&["daemon-reload"])?;
+    systemctl(&["enable", "--now", UNIT_TOR])?;
+    systemctl(&["enable", "--now", UNIT_WD])?;
+    println!("[+] serviços de usuário instalados e ativos: {UNIT_TOR}, {UNIT_WD}");
+    println!("[i] para subir no boot sem login: loginctl enable-linger $USER");
+    println!("[i] logs: journalctl --user -u {UNIT_TOR} -f");
+    Ok(())
+}
+
+pub fn remove(system: bool) -> Result<()> {
+    if system {
+        if !crate::tor::daemon::is_root() {
+            return Err(GhostError::Privilege("service remove --system".into()));
+        }
+        let dir = Path::new(SYS_UNIT_DIR);
+        let _ = systemctl_sys(&["disable", "--now", SYS_UNIT_WD]);
+        let _ = systemctl_sys(&["disable", "--now", SYS_UNIT_MAIN]);
+        let _ = fs::remove_file(dir.join(SYS_UNIT_MAIN));
+        let _ = fs::remove_file(dir.join(SYS_UNIT_WD));
+        systemctl_sys(&["daemon-reload"])?;
+        println!("[+] serviços de sistema removidos");
+        return Ok(());
+    }
+    let dir = unit_dir()?;
+    let _ = systemctl(&["disable", "--now", UNIT_WD]);
+    let _ = systemctl(&["disable", "--now", UNIT_TOR]);
+    let _ = fs::remove_file(dir.join(UNIT_TOR));
+    let _ = fs::remove_file(dir.join(UNIT_WD));
+    systemctl(&["daemon-reload"])?;
+    println!("[+] serviços removidos");
+    Ok(())
+}
+
+pub fn status(system: bool) -> Result<String> {
+    let mut out = String::new();
+    if system {
+        for u in [SYS_UNIT_MAIN, SYS_UNIT_WD] {
+            let s = systemctl_sys(&["is-active", u]).unwrap_or_else(|_| "inativo".into());
+            let en = systemctl_sys(&["is-enabled", u]).unwrap_or_else(|_| "desabilitado".into());
+            out.push_str(&format!("{u:<24} {:<10} {}\n", s.trim(), en.trim()));
+        }
+        return Ok(out);
+    }
+    for u in [UNIT_TOR, UNIT_WD] {
+        let s = systemctl(&["is-active", u]).unwrap_or_else(|_| "inativo".into());
+        let en = systemctl(&["is-enabled", u]).unwrap_or_else(|_| "desabilitado".into());
+        out.push_str(&format!("{u:<24} {:<10} {}\n", s.trim(), en.trim()));
+    }
+    Ok(out)
+}
+
+/// `ghost _tor-foreground`: escreve o torrc do profile default e substitui o
+/// processo pelo `/usr/bin/tor` via `exec()` (usado pelo systemd).
+pub fn tor_foreground(cfg: &crate::config::Config) -> Result<()> {
+    use std::io::Write;
+    use crate::tor::daemon::{self, Profile};
+
+    let profile = Profile::default_user(cfg)?;
+    if daemon::is_running(&profile) {
+        return Err(GhostError::Tor(
+            "profile default já está rodando (systemd + manual ao mesmo tempo?)".into(),
+        ));
+    }
+    let data_dir = profile.data_dir();
+    fs::create_dir_all(&data_dir).map_err(GhostError::Io)?;
+    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).map_err(GhostError::Io)?;
+    fs::set_permissions(&profile.base_dir, fs::Permissions::from_mode(0o700))
+        .map_err(GhostError::Io)?;
+    let torrc = daemon::build_torrc(cfg, &profile)?;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(profile.torrc_path())
+        .map_err(GhostError::Io)?;
+    f.write_all(torrc.as_bytes()).map_err(GhostError::Io)?;
+    drop(f);
+
+    println!("[ghost] tor foreground · torrc {}", profile.torrc_path().display());
+    let err = std::process::Command::new("/usr/bin/tor")
+        .arg("-f")
+        .arg(profile.torrc_path())
+        .exec();
+    Err(GhostError::Tor(format!("exec /usr/bin/tor falhou: {err}")))
+}

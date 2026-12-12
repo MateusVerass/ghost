@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+*.swp
+*.swo
+*~
+.DS_Store
+*.log
+*.pid
+*.sock
+*.conf
+!Cargo.toml
+!Cargo.lock
+__pycache__/
+*.pyc

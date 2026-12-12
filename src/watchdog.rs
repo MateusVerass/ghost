@@ -1,0 +1,332 @@
+//! Watchdog — mantém o estado de segurança que o usuário armou.
+//!
+//! "Armado" = kill switch ligado (`ghost killswitch on` grava `armed`). Então:
+//!   - se as regras sumirem (NetworkManager reinicia, outra ferramenta dá
+//!     flush no iptables), o watchdog REARMA o kill switch;
+//!   - se o tor morrer, nada vaza (fail-closed por construção) e o watchdog
+//!     o relança;
+//!   - bootstrap travado é reportado.
+//! Roda em foreground; `--detach` vira daemon com pidfile e log próprios.
+//! Estado privilegiado fica em `/run/ghost/` (root-only, `0700`) — nunca no
+//! diretório gravável do usuário.
+
+use std::ffi::CString;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::config::{self, Config};
+use crate::error::{GhostError, Result};
+use crate::firewall;
+use crate::tor::daemon::{self, Profile};
+
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Diretório base do estado do watchdog: root-only (`0700`) quando root,
+/// `data_dir()` quando usuário comum.
+fn state_dir() -> Result<PathBuf> {
+    if daemon::is_root() {
+        config::priv_state_dir()
+    } else {
+        let d = config::data_dir()?;
+        config::ensure_dir(&d)?;
+        Ok(d)
+    }
+}
+
+pub fn armed_path() -> Result<PathBuf> {
+    Ok(state_dir()?.join("armed"))
+}
+
+pub fn pid_path() -> Result<PathBuf> {
+    Ok(state_dir()?.join("watchdog.pid"))
+}
+
+pub fn log_path() -> Result<PathBuf> {
+    Ok(state_dir()?.join("watchdog.log"))
+}
+
+/// Arma/desarma o watchdog (chamado por killswitch on/off).
+pub fn arm(on: bool) -> Result<()> {
+    let p = armed_path()?;
+    if on {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&p)
+            .map_err(|e| GhostError::IoContext {
+                ctx: format!("abrir {}", p.display()),
+                source: e,
+            })?;
+        f.write_all(b"armed\n").map_err(GhostError::Io)
+    } else {
+        let _ = fs::remove_file(&p);
+        Ok(())
+    }
+}
+
+pub fn is_armed() -> bool {
+    if daemon::is_root() {
+        armed_path().map(|p| p.exists()).unwrap_or(false)
+    } else {
+        // Sem root, verifica também /run/ghost/armed se acessível, ou user state
+        Path::new("/run/ghost/armed").exists()
+            || Path::new("/var/lib/ghost/run/armed").exists()
+            || armed_path().map(|p| p.exists()).unwrap_or(false)
+    }
+}
+
+/// HH:MM:SS em UTC a partir do epoch (sem dependências).
+fn hhmmss() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn log(msg: &str) {
+    println!("[{}] {msg}", hhmmss());
+}
+
+fn pid_is_watchdog(pid: i32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    let Ok(cmd) = fs::read_to_string(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let args: Vec<&str> = cmd.split('\0').collect();
+    let is_ghost = args
+        .first()
+        .and_then(|a| Path::new(a).file_name())
+        .and_then(|n| n.to_str())
+        .map(|n| n.contains("ghost"))
+        .unwrap_or(false);
+    is_ghost && args.iter().any(|a| *a == "watchdog")
+}
+
+/// Loop principal. Nunca retorna em modo foreground.
+pub fn run(cfg: &Config, interval_secs: u64, keep_tor: bool) -> Result<()> {
+    let profile = Profile::current_default(cfg)?;
+    let interval = Duration::from_secs(interval_secs.max(1));
+    let mut warned_no_root = false;
+    let mut last_stale: Option<Instant> = None;
+    let mut spawned_tor: Option<Child> = None;
+    log(&format!(
+        "watchdog iniciado · intervalo {}s · root={} · armed={}",
+        interval_secs,
+        daemon::is_root(),
+        is_armed()
+    ));
+    loop {
+        // Colhe filho tor anterior se já encerrou (evita zumbis)
+        if let Some(ref mut ch) = spawned_tor {
+            if let Ok(Some(_)) = ch.try_wait() {
+                spawned_tor = None;
+            }
+        }
+
+        let armed = is_armed();
+
+        if armed {
+            let st = firewall::state();
+            if daemon::is_root() {
+                // st.killswitch exige AMBOS IPv4 (ks4) e IPv6 (ks6) ativos
+                if !st.killswitch {
+                    match firewall::target_uid(profile.privileged)
+                        .and_then(|u| firewall::killswitch_on(u, cfg.firewall.allow_lan))
+                    {
+                        Ok(()) => log("kill switch ausente/parcial → REARMADO"),
+                        Err(e) => log(&format!("falha ao rearmar kill switch: {e}")),
+                    }
+                }
+            } else if !warned_no_root {
+                log("ARMADO mas sem root: não consigo verificar/rearmar iptables (use: sudo ghost watchdog --detach)");
+                warned_no_root = true;
+            }
+        }
+
+        // tor: relança só quando faz sentido (armado ou --keep-tor)
+        if !daemon::is_running(&profile) {
+            if armed || keep_tor {
+                if armed {
+                    log("tor morto com kill switch armado — nada vaza (fail-closed); relançando");
+                }
+                match daemon::start(cfg, &profile) {
+                    Ok(h) => {
+                        spawned_tor = Some(h.child);
+                        log("tor relançado e bootstrapped");
+                    }
+                    Err(e) => log(&format!("relançamento do tor falhou: {e}")),
+                }
+            }
+        } else if let Ok(mut cc) = daemon::connect_control(cfg, &profile) {
+            if let Ok((p, s)) = cc.bootstrap() {
+                let due = last_stale
+                    .map(|t| t.elapsed() >= Duration::from_secs(60))
+                    .unwrap_or(true);
+                if p < 100 && due {
+                    log(&format!("bootstrap travado em {p}% ({s})"));
+                    last_stale = Some(Instant::now());
+                }
+            }
+        }
+
+        std::thread::sleep(interval);
+    }
+}
+
+/// Forka para background: adquire flock no pidfile (impede duplicatas),
+/// abre log sem seguir symlinks, redireciona saída e chama run().
+pub fn detach(cfg: &Config, interval_secs: u64, keep_tor: bool) -> Result<()> {
+    let log_file = log_path()?;
+    let pid_file = pid_path()?;
+
+    // Rejeita symlinks pré-existentes antes do fork
+    for p in [&log_file, &pid_file] {
+        if let Ok(meta) = fs::symlink_metadata(p) {
+            if meta.file_type().is_symlink() {
+                return Err(GhostError::Config(format!(
+                    "recusando abrir symlink no watchdog: {}",
+                    p.display()
+                )));
+            }
+        }
+    }
+
+    // Checa se já existe outro watchdog ativo
+    if let Ok(raw) = fs::read_to_string(&pid_file) {
+        if let Ok(existing) = raw.trim().parse::<i32>() {
+            if pid_is_watchdog(existing) {
+                return Err(GhostError::Other(format!(
+                    "watchdog já está rodando (pid {existing}); use `ghost watchdog --stop` antes"
+                )));
+            }
+        }
+    }
+
+    // Rotaciona log se exceder 5 MiB
+    if let Ok(meta) = fs::metadata(&log_file) {
+        if meta.len() > MAX_LOG_BYTES {
+            let _ = fs::remove_file(&log_file);
+        }
+    }
+
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(GhostError::Io(std::io::Error::last_os_error()));
+    }
+    if pid > 0 {
+        println!(
+            "[+] watchdog em background · pid {pid} · log {}",
+            log_file.display()
+        );
+        return Ok(());
+    }
+
+    unsafe {
+        libc::setsid();
+        crate::sandbox::detach_stdio();
+        if let Ok(c_log) = CString::new(log_file.as_os_str().as_encoded_bytes()) {
+            let fd = libc::open(
+                c_log.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            );
+            if fd >= 0 {
+                libc::dup2(fd, 1);
+                libc::dup2(fd, 2);
+                if fd > 2 {
+                    libc::close(fd);
+                }
+            }
+        }
+    }
+
+    let pid_handle = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&pid_file);
+    let Ok(mut f) = pid_handle else {
+        unsafe { libc::_exit(1) }
+    };
+    // Lock exclusivo não-bloqueante: garante instância única
+    let locked = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 };
+    if !locked {
+        unsafe { libc::_exit(0) }
+    }
+    let _ = write!(f, "{}", std::process::id());
+    let _ = f.flush();
+
+    if let Err(e) = run(cfg, interval_secs, keep_tor) {
+        log(&format!("watchdog encerrado: {e}"));
+    }
+    drop(f);
+    let _ = fs::remove_file(&pid_file);
+    unsafe { libc::_exit(0) }
+}
+
+/// Para um watchdog em background (validando pid > 1 e /proc/{pid}/cmdline).
+pub fn stop() -> Result<()> {
+    let pid_file = pid_path()?;
+    let raw = fs::read_to_string(&pid_file)
+        .map_err(|_| GhostError::Other("nenhum watchdog em background (sem pidfile)".into()))?;
+    let pid: i32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| GhostError::Other("pidfile corrompido".into()))?;
+    if !pid_is_watchdog(pid) {
+        let _ = fs::remove_file(&pid_file);
+        return Err(GhostError::Other(format!(
+            "pid {pid} não corresponde a um watchdog do ghost (pidfile obsoleto removido)"
+        )));
+    }
+    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    if rc != 0 {
+        return Err(GhostError::IoContext {
+            ctx: format!("sinalizar watchdog pid {pid}"),
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    for _ in 0..20 {
+        if !pid_is_watchdog(pid) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = fs::remove_file(&pid_file);
+    println!("[+] watchdog (pid {pid}) encerrado");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_format_is_hhmmss() {
+        let t = hhmmss();
+        assert_eq!(t.len(), 8);
+        assert_eq!(&t[2..3], ":");
+        assert_eq!(&t[5..6], ":");
+    }
+
+    #[test]
+    fn rejects_dangerous_pids() {
+        assert!(!pid_is_watchdog(-1));
+        assert!(!pid_is_watchdog(0));
+        assert!(!pid_is_watchdog(1));
+    }
+}

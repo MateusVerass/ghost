@@ -1,0 +1,27 @@
+[package]
+name = "ghost"
+version = "0.1.0"
+edition = "2021"
+description = "ghost — OPSEC toolkit de anonimato: Tor dedicado, kill switch, leak tests, MAC rotate, proxy chain"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "socks", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+dirs = "5"
+rand = "0.8"
+ratatui = "0.29"
+crossterm = "0.28"
+zeroize = "1"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+overflow-checks = true
+strip = true

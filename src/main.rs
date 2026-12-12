@@ -1,0 +1,840 @@
+//! ghost — OPSEC toolkit de anonimato.
+//!
+//! Fluxo típico:
+//!   ghost start            # tor dedicado (sem root)
+//!   ghost ip               # confere identidade de saída
+//!   ghost nym              # nova identidade (NEWNYM)
+//!   ghost leak             # caça vazamentos de DNS/IP
+//!   sudo ghost killswitch on   # trava o sistema: só o tor fala
+//!   proxychains4 -f ~/.config/ghost/proxychains.conf <app>
+
+mod bridges;
+mod chain;
+mod cli;
+mod config;
+mod doctor;
+mod error;
+mod firewall;
+mod mac;
+mod net;
+mod panel;
+mod persona;
+mod proxy;
+mod sandbox;
+mod service;
+mod tor;
+mod vpn;
+mod watchdog;
+
+use std::thread;
+use std::time::Duration;
+
+use clap::Parser as _;
+use cli::{Command, MacAction, SwitchAction};
+use config::Config;
+use error::Result;
+use tor::control::ControlClient;
+use tor::daemon::{self, Mode, Profile};
+
+fn main() {
+    harden_process();
+    let cli = cli::Cli::parse();
+    let mut cfg = match Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("erro: {e}");
+            std::process::exit(2);
+        }
+    };
+    let Some(command) = cli.command else {
+        print_welcome();
+        return;
+    };
+    if let Err(e) = run(&command, &mut cfg) {
+        eprintln!("erro: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// Guia exibido com `ghost` sem argumentos.
+fn print_welcome() {
+    println!("ghost — anonimato OPSEC no terminal");
+    println!();
+    println!("Comece por aqui:");
+    println!("  ghost on                    sobe o tor e mostra seu exit IP");
+    println!("  ghost run -- <comando>      roda um app no sandbox (sem rota fora do túnel, só TLS)");
+    println!("  ghost panel                 painel com tráfego ao vivo, identidade e personas");
+    println!("  sudo ghost on               MÁQUINA INTEIRA pelo túnel + kill switch (navegador incluso)");
+    println!("  ghost off                   desfaz tudo");
+    println!();
+    println!("Verificações:  ghost status · ghost ip · ghost leak · ghost doctor");
+    println!("Identidades:   ghost persona create <nome>  →  ghost run --persona <nome> -- <app>");
+    println!("Censura/DPI:   ghost bridges howto");
+    println!();
+    println!("Todos os comandos: ghost --help");
+}
+
+fn default_profile(cfg: &Config) -> Result<Profile> {
+    Profile::current_default(cfg)
+}
+
+fn connect_control(cfg: &Config) -> Result<ControlClient> {
+    daemon::connect_control(cfg, &default_profile(cfg)?)
+}
+
+/// Conecta ao tor do SISTEMA (TCP 9051) — modo `start --system`.
+fn connect_system_control(cfg: &Config) -> Result<ControlClient> {
+    use crate::config::SYSTEM_CONTROL_PORT;
+    use zeroize::Zeroizing;
+    let mut cc = ControlClient::connect(&format!("127.0.0.1:{SYSTEM_CONTROL_PORT}"))?;
+    let env_pwd = std::env::var("GHOST_TOR_CONTROL_PASSWORD").ok().map(Zeroizing::new);
+    let pwd = cfg.tor.control_password.as_deref().or_else(|| env_pwd.as_deref().map(|s| s.as_str()));
+    cc.authenticate(pwd)?;
+    Ok(cc)
+}
+
+/// Endurece o próprio processo: não-dumpável impede que outro processo do
+/// mesmo usuário leia nossa memória (cookie/senha de controle) via ptrace
+/// ou /proc/<pid>/mem, e "no_new_privs" bloqueia ganho de privilégio por
+/// setuid a partir daqui (ex.: um binário malicioso invocado por engano).
+///
+/// Mantemos o padrão do Rust para SIGPIPE (SIG_IGN) para que desconexões de
+/// sockets em `_relay`, `panel`, `watchdog` e `run` retornem `EPIPE` em vez
+/// de matar o processo.
+fn harden_process() {
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        // Marca FDs herdados >= 3 como FD_CLOEXEC via close_range (Linux 5.9+)
+        // com fallback para /proc/self/fd, evitando vazar FDs para filhos sem
+        // quebrar FDs intencionais do próprio processo.
+        let rc = libc::syscall(
+            libc::SYS_close_range,
+            3u32,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        );
+        if rc != 0 {
+            if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
+                for entry in entries.flatten() {
+                    if let Some(fd) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) {
+                        if fd >= 3 {
+                            let flags = libc::fcntl(fd, libc::F_GETFD);
+                            if flags >= 0 {
+                                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+fn run(cmd: &Command, cfg: &mut Config) -> Result<()> {
+    match cmd {
+        Command::TorForeground => service::tor_foreground(cfg),
+        Command::Relay { listen, upstream } => sandbox::relay_listen(cfg, listen, upstream),
+        Command::Bridges { action } => cmd_bridges(cfg, action),
+        Command::Watchdog { interval, detach, stop, keep_tor } => {
+            if *stop {
+                return watchdog::stop();
+            }
+            if *detach {
+                return watchdog::detach(cfg, *interval, *keep_tor);
+            }
+            watchdog::run(cfg, *interval, *keep_tor)
+        }
+        Command::Service { system, allow_lan, action } => cmd_service(*system, *allow_lan, action),
+        Command::Start { system, transparent, killswitch, allow_lan } => {
+            cmd_start(cfg, *system, *transparent, *killswitch, *allow_lan || cfg.firewall.allow_lan)
+        }
+        Command::Stop { all } => cmd_stop(cfg, *all),
+        Command::Status => cmd_status(cfg),
+        Command::Nym { count, interval, show_ip } => cmd_nym(cfg, *count, *interval, *show_ip),
+        Command::Ip => cmd_ip(cfg),
+        Command::Leak { dns, ip } => cmd_leak(cfg, *dns, *ip),
+        Command::Chain { entries, mode, tor_first, chain_len, out } => {
+            cmd_chain(cfg, entries, mode, *tor_first, *chain_len, out.as_deref())
+        }
+        Command::Proxies { country, exclude, protocol, limit, workers, timeout, top, no_validate } => {
+            cmd_proxies(cfg, country, exclude, protocol.as_deref(), *limit, *workers, *timeout, *top, *no_validate)
+        }
+        Command::Mac { iface, action } => cmd_mac(iface.as_deref(), action),
+        Command::Killswitch { allow_lan, action } => {
+            cmd_switch(cfg, action, Switch::Kill, *allow_lan || cfg.firewall.allow_lan)
+        }
+        Command::Transparent { action } => cmd_switch(cfg, action, Switch::Trans, false),
+        Command::Vpn { action } => cmd_vpn(cfg, action),
+        Command::Doctor => {
+            let findings = doctor::run(cfg)?;
+            doctor::print_report(&findings);
+            Ok(())
+        }
+        Command::Panel { theme, compact } => panel::run(cfg, theme.as_deref(), *compact),
+        Command::On { no_transparent, no_killswitch, allow_lan } => {
+            cmd_on(cfg, !*no_transparent, *no_killswitch, *allow_lan || cfg.firewall.allow_lan)
+        }
+        Command::Off => cmd_off(cfg),
+        Command::Firefox { args } => {
+            let code = sandbox::run(
+                cfg,
+                sandbox::RunOpts {
+                    persona: None,
+                    no_gui: args.iter().any(|a| a == "--headless"),
+                    tls_only: true,
+                    firefox: true,
+                    rotate: None,
+                    hostname: None,
+                    keep_home: env_flag_enabled("GHOST_SANDBOX_KEEP_HOME"),
+                    cmd: args.clone(),
+                },
+            )?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Command::Run { persona, rotate, hostname, keep_home, no_gui, allow_plain, cmd } => {
+            let code = sandbox::run(
+                cfg,
+                sandbox::RunOpts {
+                    persona: persona.clone(),
+                    no_gui: *no_gui,
+                    firefox: false,
+                    // padrão seguro: só TLS + .onion; --allow-plain desliga
+                    tls_only: !*allow_plain,
+                    rotate: *rotate,
+                    hostname: hostname.clone(),
+                    keep_home: *keep_home,
+                    cmd: cmd.clone(),
+                },
+            )?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Command::Persona { action } => {
+            use cli::PersonaAction as A;
+            let c = match action {
+                A::Create { name } => persona::PersonaCmd::Create { name: name.clone() },
+                A::List => persona::PersonaCmd::List,
+                A::Remove { name } => persona::PersonaCmd::Remove { name: name.clone() },
+                A::Start { name } => persona::PersonaCmd::Start { name: name.clone() },
+                A::Stop { name } => persona::PersonaCmd::Stop { name: name.clone() },
+            };
+            persona::handle(cfg, c)
+        }
+    }
+}
+
+/// `ghost on`: um comando pra ficar pronto. Com sudo: tor como debian-tor,
+/// kill switch forte + watchdog armado (+ transparente opcional). Sem sudo:
+/// tor do usuário e o aviso do que falta root.
+fn cmd_on(cfg: &Config, transparent: bool, no_killswitch: bool, allow_lan: bool) -> Result<()> {
+    let profile = default_profile(cfg)?;
+    println!("[*] ghost on · modo {}", if profile.privileged { "privilegiado (sudo)" } else { "usuário" });
+
+    // com sudo, uma instância de usuário segurando as portas atrapalha: encerra
+    if profile.privileged {
+        let user_profile = Profile::default_user(cfg)?;
+        if daemon::is_running(&user_profile) {
+            println!("[i] encerrando instância de usuário (portas compartilhadas)...");
+            daemon::stop(cfg, &user_profile)?;
+        }
+    }
+
+    if daemon::is_running(&profile) {
+        println!("[+] tor já está rodando");
+    } else {
+        daemon::start(cfg, &profile)?; // start espera a porta TCP liberar
+        println!("[+] tor pronto · bootstrap 100%");
+    }
+    println!("    bridges: {}", if bridges::enabled(cfg) { "LIGADAS" } else { "desligadas (tor direto)" });
+
+    if profile.privileged {
+        let uid = firewall::target_uid(true)?;
+        if !no_killswitch {
+            firewall::killswitch_on(uid, allow_lan)?;
+            watchdog::arm(true)?;
+            println!(
+                "[+] kill switch ATIVO (só uid {uid} fala · FORWARD bloqueado · LAN {}) · watchdog ARMADO",
+                if allow_lan { "liberada" } else { "bloqueada" }
+            );
+        }
+        if transparent {
+            firewall::transparent_on(uid, cfg.tor.trans_port, cfg.tor.dns_port)?;
+            println!("[+] proxy transparente ATIVO — TODO o sistema (navegador incluso) sai pelo túnel");
+        } else {
+            println!("[!] SEM transparente: só o tor passa; seus apps comuns ficam SEM internet.");
+            println!("    Use `ghost run -- <app>` pra apps isolados, ou `sudo ghost on` (com transparente).");
+        }
+        // expõe o tor privilegiado ao usuário (o sandbox só fala unix socket)
+        if let Err(e) = sandbox::ensure_priv_relay(cfg) {
+            println!("[!] relay pro usuário: {e}");
+        }
+        if !no_killswitch {
+            println!("[i] mantenha o watchdog em background: sudo ghost watchdog --detach");
+        }
+    }
+    if !profile.privileged {
+        println!("[i] kill switch / máquina toda exigem root → sudo ghost on");
+        println!();
+        println!("  ┌─ MODO USUÁRIO ───────────────────────────────────────────────────────┐");
+        println!("  │ O túnel está pronto, mas o NAVEGADOR e os apps comuns do sistema    │");
+        println!("  │ continuam saindo pelo SEU IP (é o que o meuip.com.br vai mostrar).   │");
+        println!("  │                                                                     │");
+        println!("  │ App isolado no túnel:    ghost run -- firefox                      │");
+        println!("  │ MÁQUINA INTEIRA pelo túnel:  sudo ghost on                           │");
+        println!("  └─────────────────────────────────────────────────────────────────────┘");
+    }
+
+    let mut exit = String::new();
+    match net::exit_ip_via_unix(&profile.socks_sock()) {
+        Ok(v) => {
+            exit = v;
+            println!("[+] exit IP do túnel: {exit}");
+        }
+        Err(e) => println!("[!] exit IP indisponível: {e}"),
+    }
+    if profile.privileged && transparent {
+        if !exit.is_empty() {
+            println!("[i] confira no navegador: meuip.com.br deve mostrar {exit} · pra desfazer: sudo ghost off");
+        } else {
+            println!("[i] proxy transparente ativo · pra desfazer: sudo ghost off");
+        }
+    } else if profile.privileged && !transparent && !no_killswitch {
+        println!("[i] apps comuns bloqueados por design (kill switch sem transparente) · `sudo ghost off` restaura");
+    }
+    println!("[→] app isolado: ghost run -- <comando>");
+    Ok(())
+}
+
+/// `ghost off`: remove regras (root), desarma o watchdog, encerra o tor default.
+fn cmd_off(cfg: &Config) -> Result<()> {
+    let is_root = daemon::is_root();
+    if is_root {
+        let _ = firewall::transparent_off();
+        let _ = firewall::killswitch_off();
+        if vpn::load_state().is_some() {
+            let _ = vpn::down();
+        } else {
+            let _ = firewall::vpn_killswitch_off();
+        }
+        let _ = watchdog::arm(false);
+        println!("[+] regras removidas · watchdog desarmado");
+    } else {
+        println!("[i] regras de sistema e tor privilegiado precisam de root: sudo ghost off");
+    }
+    stop_any_running(cfg)?;
+    if is_root {
+        println!("[+] tráfego normal restaurado");
+    } else {
+        println!("[+] instância de usuário encerrada (se havia firewall/tor privilegiado ativo, rode `sudo ghost off`)");
+    }
+    Ok(())
+}
+
+enum Switch {
+    Kill,
+    Trans,
+}
+
+fn cmd_start(cfg: &Config, system: bool, transparent: bool, killswitch: bool, allow_lan: bool) -> Result<()> {
+    if system {
+        println!("[*] modo system: usando a instância do sistema (9050/9051)");
+        println!("    autenticação: cookie do sistema (precisa estar no grupo debian-tor) ou senha na config");
+        let mut cc = connect_system_control(cfg)?;
+        let (p, s) = cc.bootstrap()?;
+        println!("[+] tor do sistema: bootstrap {p}% ({s})");
+        return Ok(());
+    }
+
+    if (transparent || killswitch) && !daemon::is_root() {
+        let mut flags = Vec::new();
+        if transparent {
+            flags.push("--transparent");
+        }
+        if killswitch {
+            flags.push("--killswitch");
+        }
+        return Err(error::GhostError::Privilege(format!("start {}", flags.join(" "))));
+    }
+
+    let profile = default_profile(cfg)?;
+    let mode = if profile.privileged { Mode::Privileged } else { Mode::User };
+    // com sudo, a instância de usuário segura as portas: encerra antes
+    if profile.privileged {
+        let user_profile = Profile::default_user(cfg)?;
+        if daemon::is_running(&user_profile) {
+            println!("[i] encerrando instância de usuário (portas compartilhadas)...");
+            daemon::stop(cfg, &user_profile)?;
+        }
+    }
+    if daemon::is_running(&profile) {
+        // idempotente: já rodando NÃO é erro
+        println!("[+] tor já está rodando ({mode:?})");
+    } else {
+        println!("[*] subindo tor dedicado (modo {mode:?})...");
+        daemon::start(cfg, &profile)?;
+        println!(
+            "[+] tor pronto: socks unix {} · tcp {}",
+            profile.socks_sock().display(),
+            profile.socks_port.map(|p| p.to_string()).unwrap_or_else(|| "-".into())
+        );
+    }
+    if profile.privileged {
+        sandbox::ensure_priv_relay(cfg)?;
+    }
+    if !profile.privileged {
+        println!();
+        println!("  ┌─ MODO USUÁRIO: só o túnel está pronto. Navegador/apps comuns ainda    ┐");
+        println!("  │ usam seu IP. Máquina toda: sudo ghost on · app isolado: ghost run --  │");
+        println!("  │ <comando>                                                                │");
+        println!("  └──────────────────────────────────────────────────────────────────┘");
+    } else {
+        println!("[i] sandbox fail-closed: ghost run -- <comando>");
+    }
+
+    if transparent || killswitch {
+        let uid = firewall::target_uid(profile.privileged)?;
+        if transparent {
+            firewall::transparent_on(uid, cfg.tor.trans_port, cfg.tor.dns_port)?;
+            println!("[+] proxy transparente ATIVO (tcp→{}, dns→{})", cfg.tor.trans_port, cfg.tor.dns_port);
+        }
+        if killswitch {
+            firewall::killswitch_on(uid, allow_lan)?;
+            watchdog::arm(true)?;
+            println!("[+] kill switch ATIVO (só uid {uid} fala com a internet · LAN {}) · watchdog ARMADO", if allow_lan { "liberada" } else { "bloqueada" });
+            println!("    sudo ghost watchdog --detach   # mantém rearmando se as regras sumirem");
+        }
+    } else if !profile.privileged {
+        println!("[i] dicas de endurecimento (exigem sudo):");
+        println!("      sudo ghost killswitch on      # bloqueia tudo que não é tor");
+        println!("      sudo ghost transparent on     # força todo TCP/DNS pelo túnel");
+    }
+    Ok(())
+}
+
+fn cmd_stop(cfg: &Config, all: bool) -> Result<()> {
+    if all && daemon::is_root() {
+        let _ = firewall::transparent_off();
+        let _ = firewall::killswitch_off();
+        let _ = watchdog::arm(false);
+        println!("[+] regras iptables removidas · watchdog desarmado");
+    } else if all {
+        println!("[i] para remover regras de sistema: sudo ghost stop --all");
+    }
+    // root: para as duas instâncias (privilegiada e a do usuário, se alguma
+    // estiver rodando); usuário: só a sua.
+    stop_any_running(cfg)
+}
+
+/// Encerra toda instância "default" acessível que esteja rodando.
+pub fn stop_any_running(cfg: &Config) -> Result<()> {
+    let root = daemon::is_root();
+    if root {
+        let _ = sandbox::stop_priv_relay();
+    }
+    let mut stopped = 0;
+    for p in [Profile::default_privileged(cfg), Profile::default_user(cfg)] {
+        let Ok(p) = p else { continue };
+        if (root || !p.privileged) && daemon::is_running(&p) {
+            match daemon::stop(cfg, &p) {
+                Ok(()) => {
+                    stopped += 1;
+                    println!("[+] tor dedicado encerrado ({})", p.name);
+                }
+                Err(e) => println!("[!] {}: {e}", p.name),
+            }
+        }
+    }
+    if stopped == 0 {
+        println!("[i] nenhuma instância default rodando");
+    }
+    Ok(())
+}
+
+fn cmd_status(cfg: &Config) -> Result<()> {
+    let profile = default_profile(cfg)?;
+    let running = daemon::is_running(&profile);
+    println!("tor dedicado: {}", if running { "rodando" } else { "parado" });
+    if !running && cfg.tor.socks_port != 0 && std::net::TcpStream::connect(("127.0.0.1", cfg.tor.socks_port)).is_ok() {
+        println!("  (socks TCP {} escutando — instância do outro modo; use sudo p/ detalhes)", cfg.tor.socks_port);
+    }
+
+    if running {
+        if let Ok(mut cc) = connect_control(cfg) {
+            let ver = cc.version().unwrap_or_else(|_| "?".into());
+            let (p, s) = cc.bootstrap().unwrap_or((0, "?".into()));
+            let circuits = cc.built_circuits().unwrap_or(0);
+            println!("  versão:    {ver}");
+            println!("  bootstrap: {p}% ({s})");
+            println!("  circuits:  {circuits} prontos");
+            if let Some(st) = daemon::load_state(&profile) {
+                println!("  modo:      {:?}", st.mode);
+                println!("  pid:       {}", st.pid);
+            }
+            println!("  socks:     unix {}", profile.socks_sock().display());
+        } else {
+            println!("  (control sem auth para este usuário — detalhes com sudo)");
+        }
+    }
+
+    let fw = firewall::state();
+    if fw.known {
+        println!("kill switch: {}", if fw.killswitch { "ATIVO" } else if fw.ks4 || fw.ks6 { "PARCIAL ⚠" } else { "inativo" });
+        println!("transparente: {}", if fw.transparent { "ATIVO" } else if fw.nat || fw.t6 { "PARCIAL ⚠" } else { "inativo" });
+        if fw.vpn || vpn::load_state().is_some() {
+            println!("vpn wg:      {}", if fw.vpn { "ATIVA + kill switch" } else { "configurada (kill switch inativo ⚠)" });
+        }
+    } else {
+        println!("kill switch: desconhecido (use sudo)");
+        println!("transparente: desconhecido (use sudo)");
+    }
+    let personas = Profile::list_personas();
+    if !personas.is_empty() {
+        println!("personas:    {}", personas.join(", "));
+    }
+    Ok(())
+}
+
+fn require_socks_url(cfg: &Config) -> Result<String> {
+    if cfg.tor.socks_port == 0 {
+        return Err(error::GhostError::Config(
+            "tor.socks_port está 0 (TCP SOCKS desativado); defina uma porta > 0 para este comando".into(),
+        ));
+    }
+    Ok(format!("socks5h://127.0.0.1:{}", cfg.tor.socks_port))
+}
+
+fn cmd_nym(cfg: &Config, count: u32, interval: u64, show_ip: bool) -> Result<()> {
+    let mut cc = connect_control(cfg)?;
+    let socks = if show_ip { Some(require_socks_url(cfg)?) } else { None };
+    for i in 1..=count {
+        if i > 1 {
+            thread::sleep(Duration::from_secs(interval));
+        }
+        cc.signal("NEWNYM")?;
+        cc.signal("CLEARDNSCACHE")?;
+        let mut line = format!("[{i}/{count}] identidade renovada (NEWNYM + dns cache limpo)");
+        if let Some(ref socks_url) = socks {
+            // pequena espera para circuits novos ficarem prontos
+            thread::sleep(Duration::from_secs(3));
+            match net::exit_ip_via_tor(socks_url) {
+                Ok((ip, tor)) => line.push_str(&format!(" → exit {ip} (tor={tor})")),
+                Err(e) => line.push_str(&format!(" → ip indisponível ({e})")),
+            }
+        }
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn cmd_ip(cfg: &Config) -> Result<()> {
+    let socks = require_socks_url(cfg)?;
+    let direct = net::direct_ip().ok();
+    let (exit, is_tor) = net::exit_ip_via_tor(&socks)?;
+    println!("IP direto : {}", direct.as_deref().unwrap_or("n/d"));
+    println!("IP saída  : {exit}  (tor válido: {is_tor})");
+    if is_tor && direct.as_deref() != Some(exit.as_str()) {
+        println!("veredito  : anônimo ✓ (IP real não aparece na saída)");
+    } else {
+        println!("veredito  : ATENÇÃO — tráfego não está saindo pelo tor!");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn cmd_leak(cfg: &Config, dns_only: bool, ip_only: bool) -> Result<()> {
+    let (dns_only, ip_only) = (dns_only && !ip_only, ip_only && !dns_only);
+    if !dns_only && !ip_only {
+        let socks = require_socks_url(cfg)?;
+        let report = net::audit(&socks);
+        print!("{}", net::format_report(&report));
+        let dns_leaked = report.resolvers.iter().any(|(_, r)| matches!(r, net::DnsProbeResult::Leaked(_)));
+        let ip_bad = !report.is_tor || report.exit.is_none() || (report.direct.is_some() && report.direct == report.exit);
+        if dns_leaked || ip_bad {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if ip_only {
+        let socks = require_socks_url(cfg)?;
+        let report = net::audit(&socks);
+        let r = net::IdentityReport {
+            direct: report.direct.clone(),
+            exit: report.exit.clone(),
+            is_tor: report.is_tor,
+            resolvers: vec![],
+        };
+        print!("{}", net::format_report(&r));
+        let ip_bad = !r.is_tor || r.exit.is_none() || (r.direct.is_some() && r.direct == r.exit);
+        if ip_bad {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    // dns_only
+    let mut leaked = false;
+    for r in net::system_resolvers() {
+        match net::dns_leak_probe(&r) {
+            net::DnsProbeResult::Leaked(ip) => {
+                leaked = true;
+                println!("{r}: vazaria via '{ip}' ⚠");
+            }
+            net::DnsProbeResult::Blocked => println!("{r}: sem resposta (bloqueado/ok) ✓"),
+            net::DnsProbeResult::Error(e) => {
+                leaked = true;
+                println!("{r}: erro na sonda ({e}) — resultado inconclusivo ⚠");
+            }
+        }
+    }
+    if leaked {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn cmd_chain(cfg: &Config, entries: &[String], mode: &str, tor_first: bool, chain_len: usize, out: Option<&str>) -> Result<()> {
+    let mode = match mode.to_lowercase().as_str() {
+        "strict" => chain::ChainMode::Strict,
+        "dynamic" => chain::ChainMode::Dynamic,
+        "random" => chain::ChainMode::Random,
+        "round-robin" | "roundrobin" => chain::ChainMode::RoundRobin,
+        other => return Err(error::GhostError::Config(format!("modo de chain inválido: {other} (strict|dynamic|random|round-robin)"))),
+    };
+    let mut proxies = Vec::new();
+    for e in entries {
+        proxies.push(chain::Proxy::parse(e)?);
+    }
+    let opts = chain::ChainOpts { tor_first, mode, chain_len };
+    let path = chain::generate(cfg, &proxies, &opts, out.map(std::path::PathBuf::from))?;
+    println!("[+] proxychains.conf gerado: {}", path.display());
+    println!("[i] uso: proxychains4 -f {} <comando>", path.display());
+    println!(
+        "    {} proxy(ies) · tor {} · modo {}",
+        proxies.len(),
+        if tor_first { "primeiro" } else { "por último (exit)" },
+        mode_keyword(mode)
+    );
+    if tor_first {
+        println!("    ordem: tor → proxy → alvo  (o proxy só enxerga o exit do tor)");
+    }
+    Ok(())
+}
+
+fn cmd_bridges(cfg: &mut Config, action: &cli::BridgeAction) -> Result<()> {
+    use cli::BridgeAction as B;
+    match action {
+        B::Enable { lines } => bridges::install(cfg, lines),
+        B::Disable => bridges::disable(cfg),
+        B::Status => {
+            print!("{}", bridges::status(cfg)?);
+            println!("armed (watchdog): {}", if watchdog::is_armed() { "sim" } else { "não" });
+            Ok(())
+        }
+        B::Howto => {
+            println!("{}", bridges::howto());
+            Ok(())
+        }
+    }
+}
+
+fn cmd_service(system: bool, allow_lan: bool, action: &cli::ServiceAction) -> Result<()> {
+    use cli::ServiceAction as S;
+    match action {
+        S::Install => service::install(system, allow_lan),
+        S::Remove => service::remove(system),
+        S::Status => {
+            print!("{}", service::status(system)?);
+            Ok(())
+        }
+    }
+}
+
+fn cmd_vpn(cfg: &Config, action: &cli::VpnAction) -> Result<()> {
+    use cli::VpnAction as V;
+    match action {
+        V::Up { conf, allow_lan } => {
+            let st = vpn::up(std::path::Path::new(conf), *allow_lan || cfg.firewall.allow_lan)?;
+            println!(
+                "[+] VPN WireGuard '{}' ATIVA → {}:{} · kill switch VPN ATIVO (LAN {})",
+                st.iface,
+                st.endpoint_ip,
+                st.endpoint_port,
+                if st.allow_lan { "liberada" } else { "bloqueada" }
+            );
+            println!("[i] todo o sistema agora sai pela VPN; para anonimato máximo (VPN → Tor), use `ghost run` ou `ghost firefox`");
+            Ok(())
+        }
+        V::Down => vpn::down(),
+        V::Status => {
+            print!("{}", vpn::status());
+            Ok(())
+        }
+    }
+}
+
+fn mode_keyword(m: chain::ChainMode) -> &'static str {
+    match m {
+        chain::ChainMode::Strict => "strict",
+        chain::ChainMode::Dynamic => "dynamic",
+        chain::ChainMode::Random => "random",
+        chain::ChainMode::RoundRobin => "round-robin",
+    }
+}
+
+fn cmd_proxies(
+    cfg: &Config,
+    country: &[String],
+    exclude: &[String],
+    protocol: Option<&str>,
+    limit: usize,
+    workers: usize,
+    timeout: u64,
+    top: usize,
+    no_validate: bool,
+) -> Result<()> {
+    let tor_up = daemon::is_running(&default_profile(cfg)?)
+        || (cfg.tor.socks_port != 0
+            && std::net::TcpStream::connect(("127.0.0.1", cfg.tor.socks_port)).is_ok());
+    if !tor_up {
+        return Err(error::GhostError::Tor("tor dedicado não está rodando — rode `ghost start`".into()));
+    }
+    let proto = match protocol.map(|p| p.to_lowercase()) {
+        Some(p) if p == "socks5" => Some(chain::ProxyKind::Socks5),
+        Some(p) if p == "socks4" => Some(chain::ProxyKind::Socks4),
+        Some(p) if p == "http" => Some(chain::ProxyKind::Http),
+        Some(other) => {
+            return Err(error::GhostError::Config(format!("protocolo inválido: {other} (socks5|socks4|http)")))
+        }
+        None => None,
+    };
+    let filters = proxy::Filters {
+        countries: country.to_vec(),
+        exclude: exclude.to_vec(),
+        protocol: proto,
+        limit,
+        workers,
+        timeout: Duration::from_secs(timeout),
+        ..Default::default()
+    };
+
+    println!("[*] baixando lista pública via tor (monosans/proxy-list)...");
+    if no_validate {
+        let cands = proxy::fetch_candidates(cfg, &filters)?;
+        println!("[+] {} candidatos após filtros (sem validar)", cands.len());
+        for (i, c) in cands.iter().take(40).enumerate() {
+            println!(
+                "{:>3}. {:<6} {:>21}  {}  {}",
+                i + 1,
+                c.proxy.kind.to_string(),
+                format!("{}:{}", c.proxy.host, c.proxy.port),
+                c.country.clone().unwrap_or_else(|| "--".into()),
+                c.org.clone().unwrap_or_default()
+            );
+        }
+        return Ok(());
+    }
+
+    println!("[*] validando na cadeia real tor → proxy → api.ipify.org ({} workers, timeout {}s)...", workers, timeout);
+    let run = proxy::run(cfg, &filters)?;
+    println!();
+    println!("[i] exit do tor sozinho: {}   ·   IP direto: {}", run.tor_exit, run.direct.clone().unwrap_or_else(|| "n/d".into()));
+    println!("[+] {}/{} proxies válidos (IP de saída mudou em relação ao tor):\n", run.validated.len(), run.tried);
+    for (i, v) in run.validated.iter().take(40).enumerate() {
+        println!(
+            "{:>3}. {:>5} ms  {:<6} {:>21}  {:<3}  exit {:<15}  {}",
+            i + 1,
+            v.latency_ms,
+            v.cand.proxy.kind.to_string(),
+            format!("{}:{}", v.cand.proxy.host, v.cand.proxy.port),
+            v.cand.country.clone().unwrap_or_else(|| "--".into()),
+            v.exit_ip,
+            v.cand.org.clone().unwrap_or_default()
+        );
+    }
+    let outputs = proxy::write_outputs(cfg, &run, top)?;
+    println!();
+    println!("[+] lista validada:      {}", outputs.list.display());
+    println!("[+] melhor chain:        {}  (tor + proxy mais rápido)", outputs.best_conf.display());
+    println!("[+] confs por proxy:     {}  (top {})", outputs.per_proxy_dir.display(), top);
+    println!("[i] uso: proxychains4 -f {} <comando>   ·   confira: proxychains4 -f <conf> curl ifconfig.me", outputs.best_conf.display());
+    Ok(())
+}
+
+fn cmd_mac(iface: Option<&str>, action: &MacAction) -> Result<()> {
+    let target = match iface {
+        Some(i) => i.to_string(),
+        None => mac::default_iface()
+            .ok_or_else(|| error::GhostError::Other("nenhuma interface default encontrada; informe uma".into()))?,
+    };
+    let info = match action {
+        MacAction::Show => mac::show(&target)?,
+        MacAction::Rotate => mac::rotate(&target)?,
+        MacAction::RotateVendor => mac::rotate_keep_vendor(&target)?,
+        MacAction::Restore => mac::restore(&target)?,
+    };
+    println!(
+        "iface: {} · atual: {} · permanente: {}",
+        info.iface,
+        info.current,
+        info.permanent.as_deref().unwrap_or("n/d")
+    );
+    Ok(())
+}
+
+fn cmd_switch(cfg: &Config, action: &SwitchAction, which: Switch, allow_lan: bool) -> Result<()> {
+    let profile = default_profile(cfg)?;
+    let mode_priv = profile.privileged
+        || daemon::load_state(&profile).map(|s| s.mode == Mode::Privileged).unwrap_or(false);
+    match (which, action) {
+        (Switch::Kill, SwitchAction::On) => {
+            let uid = firewall::target_uid(mode_priv)?;
+            firewall::killswitch_on(uid, allow_lan)?;
+            watchdog::arm(true)?;
+            println!(
+                "[+] kill switch ATIVO (whitelist uid {uid}; IPv6 e FORWARD bloqueados; LAN {}) · watchdog ARMADO",
+                if allow_lan { "liberada" } else { "bloqueada" }
+            );
+            println!("    sudo ghost watchdog --detach   # rearma sozinho se as regras sumirem");
+        }
+        (Switch::Kill, SwitchAction::Off) => {
+            firewall::killswitch_off()?;
+            watchdog::arm(false)?;
+            println!("[+] kill switch desativado · watchdog desarmado");
+        }
+        (Switch::Trans, SwitchAction::On) => {
+            let uid = firewall::target_uid(mode_priv)?;
+            firewall::transparent_on(uid, cfg.tor.trans_port, cfg.tor.dns_port)?;
+            println!("[+] proxy transparente ATIVO (tcp→{} dns→{})", cfg.tor.trans_port, cfg.tor.dns_port);
+        }
+        (Switch::Trans, SwitchAction::Off) => {
+            firewall::transparent_off()?;
+            println!("[+] proxy transparente desativado");
+        }
+        (_, SwitchAction::Status) => {
+            let st = firewall::state();
+            if st.known {
+                println!(
+                    "kill switch: {}   transparente: {}",
+                    if st.killswitch { "ATIVO" } else if st.ks4 || st.ks6 { "PARCIAL ⚠" } else { "inativo" },
+                    if st.transparent { "ATIVO" } else if st.nat || st.t6 { "PARCIAL ⚠" } else { "inativo" }
+                );
+                print!("{}", firewall::dump());
+            } else {
+                println!("kill switch: desconhecido (use sudo)   transparente: desconhecido (use sudo)");
+            }
+        }
+    }
+    Ok(())
+}
