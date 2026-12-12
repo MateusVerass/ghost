@@ -60,6 +60,63 @@ sudo ghost off
 
 ---
 
+## Como funciona
+
+```mermaid
+flowchart LR
+    subgraph Modo1["1. Por App (sem root)"]
+        A["App / Firefox<br/>(ghost run / ghost firefox)"] -->|Namespaces + Landlock<br/>só loopback + TLS/ClientHello| B["Relay 127.0.0.1:9050"]
+        B -->|Unix Socket| C["Tor Dedicado / Persona"]
+    end
+
+    subgraph Modo2["2. Máquina Inteira (sudo ghost on)"]
+        D["Todo o Sistema"] -->|iptables atômico<br/>GHOST_NAT + GHOST_KS + FORWARD| C
+    end
+
+    subgraph Modo3["3. VPN → Tor (sudo ghost vpn up)"]
+        E["Sistema + ghost run"] -->|GHOST_VPN4/6| F["WireGuard (wg0)"]
+        F -->|esconde Tor do ISP| C
+    end
+
+    C -->|obfs4 / webtunnel opcional| G(("Rede Tor<br/>3 saltos"))
+    G --> H["Internet / .onion"]
+```
+
+---
+
+## Painel TUI (`ghost panel`)
+
+Tráfego ao vivo (download/upload nos últimos 60s), bootstrap, exit IP, veredito de DNS e troca de personas:
+
+```text
+┌ ghost ─────────────────────────────────────────────────────────────────────────────────┐
+│  ghost   TÚNEL ATIVO   obfs4 · 2   default · nyms 0                                    │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+┌ TÚNEL ─────────────────────┐┌ TRÁFEGO ↓ download ↑ up┐┌ LOG ───────────────────────────┐
+│ ████100% bootstrapped ████ ││ 4.8 MB/│               ││ 002s exit 204.8.96.67 · tor=tr │
+│ circuits 17  ·  tor 0.4.9. ││        │               ││ 000s DNS 9.9.9.9 bloqueado/ok  │
+│ bridges obfs4 · 2  ·  User ││        │               ││ 000s DNS 1.1.1.1 bloqueado/ok  │
+└────────────────────────────┘│        │               ││ 000s painel iniciado · tema da │
+┌ IDENTIDADE ────────────────┐│        │           ⢰   ││                                │
+│ IP direto  203.0.113.42    ││        │           ⢸   ││                                │
+│ IP de saída 204.8.96.67    ││ 2.4 MB/│           ⢸   ││                                │
+│          ANÔNIMO ✓         ││        │           ⢸   ││                                │
+│                            ││        │           ⠘⡄  ││                                │
+└────────────────────────────┘│        │            ⡇  ││                                │
+DNS 0/2 vazam ✓               │        │           ⢰⡇  ││                                │
+                              │        │           ⠘⡄  ││                                │
+                              │ 0      │            ⢇⡀ ││                                │
+                              │        └────────────── ││                                │
+                              │     -60s     -30  gora ││                                │
+                              └────────────────────────┘└────────────────────────────────┘
+↓ total 3.1 MB  ↑ total 945.3 KB   ↑ 0 B/s   ↓ 0 B/s
+ N ova identidade   L eak   I Ps   P ersona   S tart/stop   T ema   ? ajuda   Q sair
+```
+
+Teclas: `N` nova identidade · `L` leak test DNS · `I` reconsultar IPs · `P` trocar persona · `S` ligar/parar Tor · `T` tema (`dark`, `light`, `matrix`, `contrast`, `retro`) · `?` ajuda · `Q` sair.
+
+---
+
 ## Principais recursos
 
 - **Sandbox *fail-closed* (`ghost run` / `ghost firefox`):** namespaces (`user`, `net`, `pid`, `mount`, `uts`, `ipc`) + **Landlock**. Dentro do sandbox só existe `lo` — sem rota para a internet. Por padrão exige **TLS (`ClientHello`) ou `.onion`** (`--allow-plain` libera HTTP puro) e isola `/home`, `/dev/shm`, `/run/dbus`, hostname e `machine-id`.
