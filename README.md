@@ -1,8 +1,19 @@
+<p align="center">
+  <img src="assets/banner.jpg" alt="ghost — OPSEC Anonymity Toolkit" width="100%" />
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-2021-orange?style=flat-square&logo=rust" alt="Rust" />
+  <img src="https://img.shields.io/badge/Platform-Linux-informational?style=flat-square&logo=linux" alt="Linux" />
+  <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License" />
+  <img src="https://img.shields.io/badge/Tests-40%20passing-brightgreen?style=flat-square" alt="40 Tests Passing" />
+</p>
+
 # ghost
 
-**OPSEC toolkit de anonimato em Rust** — sandbox de app *fail-closed* por namespaces,
-identidades tor isoladas (personas), kill switch não-destrutivo, verificação honesta
-de vazamentos e listas de proxy validadas na cadeia real.
+**OPSEC toolkit de anonimato em Rust** — sandbox de app *fail-closed* por namespaces + Landlock,
+identidades Tor isoladas (personas), kill switch atômico não-destrutivo, VPN WireGuard integrada,
+verificação honesta de vazamentos e painel TUI ao vivo.
 
 Não é um clone do anonsurf. O anonsurf liga o tor no sistema inteiro (tudo-ou-nada,
 root, uma identidade só, iptables/LD_PRELOAD). O ghost inverte: **identidade por app,
@@ -195,8 +206,15 @@ Para uso diário em casa com velocidade total, UDP e sem captchas: use `ghost vp
 
 ```bash
 git clone https://github.com/MateusVerass/ghost.git && cd ghost
-cargo build --release && sudo cp target/release/ghost /usr/local/bin/
-sudo apt install tor iptables macchanger proxychains4 lyrebird wireguard-tools
+./install.sh                    # instala dependências (apt/pacman/dnf), compila e instala em /usr/local/bin/ghost
+```
+
+Opções do instalador:
+
+```bash
+./install.sh --check            # apenas verifica dependências e requisitos do kernel
+./install.sh --skip-deps        # só compila e instala (sem rodar apt/pacman/dnf)
+./install.sh --prefix ~/.local  # instalação local sem root (~/.local/bin/ghost)
 ```
 
 Requisito do sandbox: `kernel.unprivileged_userns_clone=1` (padrão em Kali).
