@@ -21,7 +21,7 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Tudo pronto num comando: tor + exit IP. Com sudo: kill switch forte + MÁQUINA INTEIRA pelo túnel
+    /// Tudo pronto num comando: tor + exit IP. Com sudo: kill switch forte + MÁQUINA INTEIRA pelo túnel + watchdog
     On {
         /// (sudo) NÃO redireciona o sistema — só tor + kill switch (seus apps comuns ficam SEM internet)
         #[arg(long)]
@@ -32,6 +32,9 @@ pub enum Command {
         /// (sudo) Libera acesso à rede local (roteador, NAS, impressora, SSH na LAN) com kill switch ativo
         #[arg(long)]
         allow_lan: bool,
+        /// Ativa ruído de cobertura anti-IA (estilo Mullvad DAITA) dentro do túnel
+        #[arg(long)]
+        chaff: bool,
     },
     /// Desfaz tudo: regras, VPN WireGuard, watchdog, tor
     Off,
@@ -162,13 +165,25 @@ pub enum Command {
         #[arg(long)]
         compact: bool,
     },
-    /// Firefox no sandbox: perfil efêmero, proxy do túnel e prefs de anonimato (WebRTC off, anti-fingerprint)
+    /// Firefox no sandbox: perfil efêmero, circuito exclusivo e prefs de anonimato (WebRTC/DoH off)
     Firefox {
+        /// Identidade isolada (persona)
+        #[arg(long)]
+        persona: Option<String>,
+        /// Saída limpa automática (`Tor → Proxy Limpo`) para abrir sites que bloqueiam o Tor (sem CAPTCHA)
+        #[arg(long)]
+        clean_exit: bool,
+        /// Proxy de saída limpa explícito (`socks5://host:port` ou `http://host:port`)
+        #[arg(long)]
+        exit_proxy: Option<String>,
+        /// Ativa ruído de cobertura anti-IA (DAITA) durante a navegação
+        #[arg(long)]
+        chaff: bool,
         /// URL inicial e/ou argumentos do Firefox (ex.: https://x --private-window)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Sandbox FAIL-CLOSED por namespaces: app sem rota pra internet, só tor
+    /// Sandbox FAIL-CLOSED por namespaces: app sem rota pra internet, só tor (circuito exclusivo por app)
     Run {
         /// Identidade isolada (persona); default = instância principal
         #[arg(long)]
@@ -185,14 +200,36 @@ pub enum Command {
         /// Sem X11/Wayland: isola ao máximo (sem keylog/screenshot via X, sem sockets abstratos)
         #[arg(long)]
         no_gui: bool,
-        /// Permite HTTP puro/portas sem TLS (PADRÃO é só TLS + .onion: HTTP
-        /// vira falha fechada e o exit node nunca recebe texto claro)
+        /// Permite HTTP puro/portas sem TLS (PADRÃO é só TLS + .onion)
         #[arg(long)]
         allow_plain: bool,
+        /// Saída limpa automática (`Tor → Proxy Limpo`) anti-bloqueio Cloudflare/sites
+        #[arg(long)]
+        clean_exit: bool,
+        /// Proxy de saída limpa explícito (`socks5://host:port` ou `http://host:port`)
+        #[arg(long)]
+        exit_proxy: Option<String>,
+        /// Ativa ruído de cobertura anti-IA (DAITA) durante a execução
+        #[arg(long)]
+        chaff: bool,
         /// Comando e argumentos (use `--` antes)
         #[arg(trailing_var_arg = true, required = true)]
         cmd: Vec<String>,
     },
+    /// Split-tunneling: roda UM app fora do Tor/kill switch (jogos UDP, bancos, streaming; requer sudo)
+    Bypass {
+        /// Comando e argumentos a executar fora do túnel Tor (use `--` antes)
+        #[arg(trailing_var_arg = true, required = true)]
+        cmd: Vec<String>,
+    },
+    /// Sincroniza ou audita o relógio via consenso HTTPS sobre Tor (sem NTP UDP; estilo Whonix sdwdate)
+    TimeSync {
+        /// (sudo) Ajusta o relógio do sistema para a mediana das fontes HTTPS
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Botão de emergência OPSEC: trava 100% da rede, mata sandboxes, limpa caches/clipboard e gira MAC (sudo)
+    Panic,
     /// Identidades tor isoladas (guards/circuits próprios por persona)
     Persona {
         #[command(subcommand)]
@@ -203,12 +240,12 @@ pub enum Command {
         #[command(subcommand)]
         action: BridgeAction,
     },
-    /// Watchdog: rearma o kill switch se sumir e relança o tor se cair
+    /// Watchdog: rearma o kill switch, sincroniza relógio via Tor e relança o tor se cair
     Watchdog {
         /// Segundos entre verificações
         #[arg(long, default_value_t = 5)]
         interval: u64,
-        /// Roda em background (pidfile + log em ~/.local/share/ghost/)
+        /// Roda em background (pidfile + log)
         #[arg(long)]
         detach: bool,
         /// Encerra um watchdog em background
@@ -217,8 +254,11 @@ pub enum Command {
         /// Relança o tor mesmo sem kill switch armado
         #[arg(long)]
         keep_tor: bool,
+        /// Mantém ruído de cobertura anti-IA (DAITA) ativo em background
+        #[arg(long)]
+        chaff: bool,
     },
-    /// Serviços systemd (usuário ou `--system` com sudo para VPN/kill switch no boot)
+    /// Serviços systemd (usuário ou `--system` com sudo para VPN/kill switch automático no boot)
     Service {
         /// Instala/gerencia serviços de SISTEMA (/etc/systemd/system, requer sudo)
         #[arg(long, global = true)]
@@ -226,6 +266,12 @@ pub enum Command {
         /// (com --system install) Libera acesso à rede local (RFC1918) no boot
         #[arg(long, global = true)]
         allow_lan: bool,
+        /// (com --system install) Ativa ruído anti-IA (DAITA) automaticamente no boot
+        #[arg(long, global = true)]
+        chaff: bool,
+        /// (com --system install) Sobe WireGuard/AmneziaWG (.conf) + Tor no boot (modo VPN → Tor)
+        #[arg(long, global = true)]
+        vpn: Option<String>,
         #[command(subcommand)]
         action: ServiceAction,
     },
@@ -246,8 +292,11 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum BridgeAction {
-    /// Instala linhas (use --bridge) ou religa as salvas; reinicia o tor
+    /// Instala linhas (use --bridge), ativa Snowflake zero-config (--snowflake) ou religa as salvas
     Enable {
+        /// Usa Snowflake WebRTC integrado (zero configuração manual; disfarça Tor de chamada de vídeo)
+        #[arg(long)]
+        snowflake: bool,
         #[arg(long = "bridge", value_name = "LINE")]
         lines: Vec<String>,
     },

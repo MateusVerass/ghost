@@ -18,15 +18,23 @@ use crate::tor::daemon::{self, Profile};
 
 pub const LYREBIRD: &str = "/usr/bin/lyrebird";
 pub const OBFS4PROXY: &str = "/usr/bin/obfs4proxy";
-const TRANSPORTS: [&str; 3] = ["obfs4", "webtunnel", "vanilla"];
+pub const SNOWFLAKE_CLIENT: &str = "/usr/bin/snowflake-client";
+const TRANSPORTS: [&str; 4] = ["obfs4", "webtunnel", "snowflake", "vanilla"];
+
+/// Bridges oficiais Snowflake do Tor Project (WebRTC efêmero + domain fronting + uTLS).
+pub const SNOWFLAKE_DEFAULT_BRIDGES: [&str; 2] = [
+    "snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 fingerprint=2B280B23E1107BB62ABFC40DDCC8824814F80A72 url=https://1098762253.rsc.cdn77.org/ fronts=www.cdn77.com,www.phpmyadmin.net ice=stun:stun.l.google.com:19302,stun:stun.antisip.com:3478,stun:stun.bluesip.net:3478,stun:stun.dus.net:3478,stun:stun.epygi.com:3478,stun:stun.sonetel.com:3478,stun:stun.uls.co.za:3478,stun:stun.voipgate.com:3478 utls-imitate=hellorandomizedalpn",
+    "snowflake 192.0.2.4:80 8838024498816A039FCBBAB14E6F40A0843051FA fingerprint=8838024498816A039FCBBAB14E6F40A0843051FA url=https://1098762253.rsc.cdn77.org/ fronts=www.cdn77.com,www.phpmyadmin.net ice=stun:stun.l.google.com:19302,stun:stun.antisip.com:3478,stun:stun.bluesip.net:3478,stun:stun.dus.net:3478,stun:stun.epygi.com:3478,stun:stun.sonetel.net:3478,stun:stun.uls.co.za:3478,stun:stun.voipgate.com:3478 utls-imitate=hellorandomizedalpn",
+];
 
 /// Caminho do plugin instalado para um transporte específico.
-/// `webtunnel` exige `lyrebird` (obfs4proxy não suporta webtunnel).
+/// `webtunnel` exige `lyrebird`; `snowflake` exige `snowflake-client`.
 pub fn plugin_for_transport(transport: &str) -> Option<&'static str> {
-    if transport == "webtunnel" {
-        return Path::new(LYREBIRD).exists().then_some(LYREBIRD);
+    match transport {
+        "webtunnel" => Path::new(LYREBIRD).exists().then_some(LYREBIRD),
+        "snowflake" => Path::new(SNOWFLAKE_CLIENT).exists().then_some(SNOWFLAKE_CLIENT),
+        _ => plugin_path(),
     }
-    plugin_path()
 }
 
 /// Caminho do plugin instalado (lyrebird é o sucessor oficial do obfs4proxy).
@@ -71,15 +79,15 @@ pub fn validate_line(raw: &str) -> Result<String> {
     let line = raw.trim();
     let line = line.strip_prefix("Bridge ").or_else(|| line.strip_prefix("bridge ")).unwrap_or(line).trim();
 
-    if line.is_empty() || line.len() > 512 {
-        return Err(GhostError::Config("linha de bridge vazia ou longa demais (máx 512)".into()));
+    if line.is_empty() || line.len() > 1024 {
+        return Err(GhostError::Config("linha de bridge vazia ou longa demais (máx 1024)".into()));
     }
     // anti-injeção no torrc: só printable ASCII e sem continuação de linha '\'
     if !line.chars().all(|c| c.is_ascii_graphic() || c == ' ') || line.ends_with('\\') {
         return Err(GhostError::Config("linha de bridge contém caractere de controle/quebra ou '\\' final".into()));
     }
     let transport = transport_of(line)
-        .ok_or_else(|| GhostError::Config(format!("transporte desconhecido em '{line}' (obfs4 | webtunnel | vanilla)")))?;
+        .ok_or_else(|| GhostError::Config(format!("transporte desconhecido em '{line}' (obfs4 | webtunnel | snowflake | vanilla)")))?;
 
     let rest = line[transport.len()..].trim_start();
     let body = strip_webtunnel_opts(transport, rest)?;
@@ -114,13 +122,19 @@ pub fn validate_line(raw: &str) -> Result<String> {
     if transport == "webtunnel" && !line.contains("url=") {
         return Err(GhostError::Config(format!("bridge webtunnel precisa de url= em '{line}'")));
     }
+    if transport == "snowflake" && (!line.contains("url=") || !line.contains("ice=")) {
+        return Err(GhostError::Config(format!("bridge snowflake precisa de url= e ice= em '{line}'")));
+    }
     Ok(line.to_string())
 }
 
-/// Linhas válidas da config (ignora entradas inválidas com aviso); vazio se desligado.
+/// Linhas válidas da config (ou Snowflake integrado quando `cfg.bridges.snowflake = true`).
 pub fn effective_lines(cfg: &Config) -> Vec<String> {
     if !cfg.bridges.enabled {
         return Vec::new();
+    }
+    if cfg.bridges.snowflake {
+        return SNOWFLAKE_DEFAULT_BRIDGES.iter().map(|s| (*s).to_string()).collect();
     }
     cfg.bridges
         .lines
@@ -136,7 +150,7 @@ pub fn effective_lines(cfg: &Config) -> Vec<String> {
 }
 
 pub fn enabled(cfg: &Config) -> bool {
-    cfg.bridges.enabled && !cfg.bridges.lines.is_empty()
+    cfg.bridges.enabled && (cfg.bridges.snowflake || !cfg.bridges.lines.is_empty())
 }
 
 /// Transportes distintos exigidos pelas linhas.
@@ -172,10 +186,10 @@ fn preflight(lines: &[String]) -> Result<()> {
     }
     let checkable: Vec<&String> = lines
         .iter()
-        .filter(|l| transport_of(l) != Some("webtunnel"))
+        .filter(|l| !matches!(transport_of(l), Some("webtunnel" | "snowflake")))
         .collect();
     if checkable.is_empty() {
-        println!("    (webtunnel usa URL HTTPS, sem pré-cheque TCP direto)");
+        println!("    (webtunnel/snowflake usam broker HTTPS/WebRTC, sem pré-cheque TCP direto)");
         return Ok(());
     }
     let mut reachable = 0usize;
@@ -235,8 +249,48 @@ fn has_ipv6_route() -> bool {
     false
 }
 
-/// Instala (ou religa) bridges. Sem `raw_lines`, valida e reutiliza as linhas já salvas.
-pub fn install(cfg: &mut Config, raw_lines: &[String]) -> Result<()> {
+/// Ativa bridges Snowflake zero-config (WebRTC disfarçado de chamada de vídeo).
+pub fn install_snowflake(cfg: &mut Config) -> Result<()> {
+    if plugin_for_transport("snowflake").is_none() {
+        return Err(GhostError::Other(
+            "Snowflake precisa do cliente oficial: sudo apt install snowflake-client".into(),
+        ));
+    }
+    let prev = (cfg.bridges.enabled, cfg.bridges.snowflake, cfg.bridges.lines.clone());
+    cfg.bridges.enabled = true;
+    cfg.bridges.snowflake = true;
+    let path = cfg.save()?;
+    println!("[+] Snowflake ativado (zero-config WebRTC) em {}", path.display());
+
+    let profile = Profile::current_default(cfg)?;
+    if daemon::is_running(&profile) {
+        daemon::stop(cfg, &profile)?;
+    }
+    println!("[*] iniciando tor via Snowflake (proxies WebRTC voluntários)...");
+    match daemon::start(cfg, &profile) {
+        Ok(_) => {
+            println!("[+] tor bootstrapped ATRAVÉS DO SNOWFLAKE ✓ (tráfego disfarçado de WebRTC)");
+            Ok(())
+        }
+        Err(e) => {
+            println!("[!] bootstrap via Snowflake falhou: {e}");
+            cfg.bridges.enabled = prev.0;
+            cfg.bridges.snowflake = prev.1;
+            cfg.bridges.lines = prev.2;
+            let _ = cfg.save();
+            let _ = daemon::stop(cfg, &profile);
+            let _ = daemon::start(cfg, &profile);
+            Err(e)
+        }
+    }
+}
+
+/// Instala (ou religa) bridges. Sem `raw_lines`, valida e reutiliza as linhas já salvas (ou Snowflake).
+pub fn install(cfg: &mut Config, raw_lines: &[String], use_snowflake: bool) -> Result<()> {
+    if use_snowflake || (raw_lines.is_empty() && cfg.bridges.snowflake) {
+        return install_snowflake(cfg);
+    }
+    cfg.bridges.snowflake = false;
     let mut lines = Vec::new();
     for r in raw_lines {
         lines.push(validate_line(r)?);
@@ -319,16 +373,18 @@ pub fn status(cfg: &Config) -> Result<String> {
     let mut out = String::new();
     let lines = effective_lines(cfg);
     out.push_str(&format!(
-        "bridges: {} · {} linha(s) salva(s)\n",
+        "bridges: {}{} · {} linha(s) ativa(s)\n",
         if cfg.bridges.enabled { "LIGADAS" } else { "DESLIGADAS" },
-        cfg.bridges.lines.len()
+        if cfg.bridges.snowflake { " (Snowflake WebRTC)" } else { "" },
+        lines.len()
     ));
     for l in &lines {
         out.push_str(&format!("  {l}\n"));
     }
     out.push_str(&format!(
-        "plugin: {}\n",
-        plugin_path().unwrap_or("AUSENTE (sudo apt install lyrebird)")
+        "plugins: obfs4/webtunnel={} · snowflake={}\n",
+        plugin_path().unwrap_or("AUSENTE (apt install lyrebird)"),
+        plugin_for_transport("snowflake").unwrap_or("AUSENTE (apt install snowflake-client)")
     ));
     let profile = Profile::current_default(cfg)?;
     if daemon::is_running(&profile) {
@@ -349,22 +405,22 @@ pub fn status(cfg: &Config) -> Result<String> {
 
 pub fn howto() -> String {
     format!(
-        "Como obter linhas de bridge (o Tor Project exige interação humana por design):\n\
+        "Como ativar bridges (contorno de DPI e ocultação do uso de Tor no ISP):\n\
          \n\
-         1. Navegador (não anônimo): https://bridges.torproject.org — escolha obfs4/webtunnel,\n\
-         \x20  resolva o captcha, copie as linhas.\n\
-         2. Telegram: @GetBridgesBot — envie /obfs4 ou /webtunnel, copie as linhas.\n\
-         3. E-mail (Gmail/Riseup): mailto:bridges@torproject.org com corpo 'get transport obfs4'.\n\
+         OPÇÃO RÁPIDA (ZERO CONFIGURAÇÃO — WebRTC Snowflake):\n\
+         \x20  sudo apt install snowflake-client\n\
+         \x20  ghost bridges enable --snowflake\n\
+         \n\
+         OPÇÃO MANUAL (obfs4 / webtunnel — o Tor Project exige interação humana):\n\
+         1. Navegador: https://bridges.torproject.org — escolha obfs4/webtunnel.\n\
+         2. Telegram: @GetBridgesBot — envie /obfs4 ou /webtunnel.\n\
+         3. E-mail (Gmail/Riseup): bridges@torproject.org com corpo 'get transport obfs4'.\n\
          \n\
          Depois:\n\
          \x20  ghost bridges enable --bridge 'obfs4 IP:PORT FP cert=... iat-mode=0' \\\n\
-         \x20                   --bridge 'webtunnel [url=https://... ver=0.0.2] IP:PORT FP'\n\
+         \x20                   --bridge 'webtunnel [IPv6]:PORT FP url=https://... ver=0.0.2'\n\
          \n\
-         Plugin necessário (já detecta): {LYREBIRD} (ou {OBFS4PROXY})\n\
-         \x20  sudo apt install lyrebird\n\
-         \n\
-         OPSEC: pedir bridges revela seu IP ao Tor Project — use uma conexão não sensível\n\
-         ou Telegram/e-mail descartáveis. Prefira várias linhas (3+).\n"
+         Plugins: {LYREBIRD} (obfs4/webtunnel) · {SNOWFLAKE_CLIENT} (snowflake)\n"
     )
 }
 
@@ -393,6 +449,9 @@ mod tests {
         assert!(l.starts_with("webtunnel"));
         let l_wt_v6 = validate_line(&format!("webtunnel [2001:db8::1]:443 {FP} url=https://x.example/path ver=0.0.2")).unwrap();
         assert!(l_wt_v6.starts_with("webtunnel [2001:db8::1]:443"));
+        for sf in SNOWFLAKE_DEFAULT_BRIDGES {
+            assert!(validate_line(sf).is_ok(), "snowflake default deve ser válida: {sf}");
+        }
         assert!(validate_line(&format!("vanilla 192.0.2.1:443 {FP}")).is_ok());
     }
 

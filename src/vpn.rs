@@ -28,16 +28,56 @@ pub struct VpnState {
     pub endpoint_ip: IpAddr,
     pub endpoint_port: u16,
     pub allow_lan: bool,
+    #[serde(default = "default_driver")]
+    pub driver: String,
 }
 
-fn wg_quick_bin() -> Result<&'static str> {
+fn default_driver() -> String {
+    "wireguard".into()
+}
+
+/// Detecta se o arquivo `.conf` contém parâmetros de ofuscação do AmneziaWG
+/// (`Jc`, `Jmin`, `Jmax`, `S1`, `S2`, `H1`..`H4`).
+fn is_amnezia_conf(conf_text: &str, path: &Path) -> bool {
+    if path.extension().and_then(|e| e.to_str()) == Some("awg") {
+        return true;
+    }
+    const AWG_KEYS: [&str; 9] = ["jc", "jmin", "jmax", "s1", "s2", "h1", "h2", "h3", "h4"];
+    for line in conf_text.lines() {
+        let clean = line.split('#').next().unwrap_or("").trim();
+        if let Some((k, _)) = clean.split_once('=') {
+            if AWG_KEYS.contains(&k.trim().to_ascii_lowercase().as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn vpn_runner_bin(amnezia: bool) -> Result<(&'static str, &'static str)> {
+    if amnezia {
+        for c in ["/usr/bin/awg-quick", "/usr/sbin/awg-quick", "/usr/local/bin/awg-quick"] {
+            if Path::new(c).exists() {
+                return Ok((c, "amneziawg"));
+            }
+        }
+        return Err(GhostError::Other(
+            "config AmneziaWG detectada mas `awg-quick` não está instalado (instale AmneziaWG ou use config WireGuard padrão)".into(),
+        ));
+    }
     for c in ["/usr/bin/wg-quick", "/usr/sbin/wg-quick", "/sbin/wg-quick"] {
         if Path::new(c).exists() {
-            return Ok(c);
+            return Ok((c, "wireguard"));
+        }
+    }
+    // Se wg-quick não existir mas awg-quick existir, awg-quick é retrocompatível!
+    for c in ["/usr/bin/awg-quick", "/usr/sbin/awg-quick", "/usr/local/bin/awg-quick"] {
+        if Path::new(c).exists() {
+            return Ok((c, "amneziawg"));
         }
     }
     Err(GhostError::Other(
-        "wg-quick não encontrado (instale com: sudo apt install wireguard-tools)".into(),
+        "wg-quick/awg-quick não encontrado (instale com: sudo apt install wireguard-tools)".into(),
     ))
 }
 
@@ -107,12 +147,11 @@ fn resolve_endpoint_ip(host: &str, port: u16) -> Result<IpAddr> {
         .ok_or_else(|| GhostError::Net(format!("nenhum IP retornado para '{host}'")))
 }
 
-/// Sobe uma interface WireGuard a partir de `<conf>` e arma o kill switch VPN.
+/// Sobe uma interface WireGuard ou AmneziaWG a partir de `<conf>` e arma o kill switch VPN.
 pub fn up(conf_path: &Path, allow_lan: bool) -> Result<VpnState> {
     if !daemon::is_root() {
         return Err(GhostError::Privilege(format!("vpn up {}", conf_path.display())));
     }
-    let wg_quick = wg_quick_bin()?;
     let canonical = fs::canonicalize(conf_path).map_err(|e| GhostError::IoContext {
         ctx: format!("abrir config WireGuard {}", conf_path.display()),
         source: e,
@@ -132,25 +171,27 @@ pub fn up(conf_path: &Path, allow_lan: bool) -> Result<VpnState> {
         ctx: format!("ler {}", canonical.display()),
         source: e,
     })?;
+    let amnezia = is_amnezia_conf(&raw, &canonical);
+    let (runner, driver_name) = vpn_runner_bin(amnezia)?;
     let (ep_host, ep_port) = parse_endpoint(&raw)?;
     let ep_ip = resolve_endpoint_ip(&ep_host, ep_port)?;
 
-    // Sobe a interface via wg-quick
-    let out = Command::new(wg_quick)
+    // Sobe a interface via wg-quick / awg-quick
+    let out = Command::new(runner)
         .arg("up")
         .arg(&canonical)
         .output()
         .map_err(GhostError::Io)?;
     if !out.status.success() {
         return Err(GhostError::Other(format!(
-            "wg-quick up falhou: {}",
+            "{runner} up falhou: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
 
     // Arma o kill switch VPN (se falhar, derruba a interface para não ficar sem proteção)
     if let Err(e) = firewall::vpn_killswitch_on(&iface, ep_ip, ep_port, allow_lan) {
-        let _ = Command::new(wg_quick).arg("down").arg(&canonical).output();
+        let _ = Command::new(runner).arg("down").arg(&canonical).output();
         return Err(e);
     }
 
@@ -160,6 +201,7 @@ pub fn up(conf_path: &Path, allow_lan: bool) -> Result<VpnState> {
         endpoint_ip: ep_ip,
         endpoint_port: ep_port,
         allow_lan,
+        driver: driver_name.to_string(),
     };
     let sp = state_path()?;
     let json = serde_json::to_string_pretty(&st)?;
@@ -182,15 +224,16 @@ pub fn down() -> Result<()> {
     }
     let _ = firewall::vpn_killswitch_off();
     if let Some(st) = load_state() {
-        if let Ok(wg_quick) = wg_quick_bin() {
-            let out = Command::new(wg_quick)
+        let want_awg = st.driver == "amneziawg";
+        if let Ok((runner, _)) = vpn_runner_bin(want_awg).or_else(|_| vpn_runner_bin(false)) {
+            let out = Command::new(runner)
                 .arg("down")
                 .arg(&st.conf_path)
                 .output()
                 .map_err(GhostError::Io)?;
             if !out.status.success() {
                 eprintln!(
-                    "[!] wg-quick down aviso: {}",
+                    "[!] {runner} down aviso: {}",
                     String::from_utf8_lossy(&out.stderr).trim()
                 );
             }
@@ -198,7 +241,7 @@ pub fn down() -> Result<()> {
         if let Ok(sp) = state_path() {
             let _ = fs::remove_file(sp);
         }
-        println!("[+] VPN WireGuard '{}' encerrada · kill switch VPN removido", st.iface);
+        println!("[+] VPN {} '{}' encerrada · kill switch VPN removido", st.driver, st.iface);
     } else {
         println!("[i] nenhuma VPN WireGuard gerenciada pelo ghost estava ativa");
     }
@@ -217,7 +260,8 @@ pub fn status() -> String {
                 "desconhecido (use sudo)"
             };
             format!(
-                "VPN WireGuard: {} ({})\n  config:      {}\n  endpoint:    {}:{}\n  allow_lan:   {}\n  kill switch: {ks}\n  dica:        `ghost run` / `ghost firefox` agora rodam Tor SOBRE esta VPN (VPN → Tor)\n",
+                "VPN ({}) : {} ({})\n  config:      {}\n  endpoint:    {}:{}\n  allow_lan:   {}\n  kill switch: {ks}\n  dica:        `ghost run` / `ghost firefox` agora rodam Tor SOBRE esta VPN (VPN → Tor)\n",
+                st.driver,
                 if up { "ATIVA" } else { "INTERFACE AUSENTE ⚠" },
                 st.iface,
                 st.conf_path.display(),
@@ -249,5 +293,9 @@ mod tests {
         );
 
         assert!(parse_endpoint("[Interface]\nAddress = 10.0.0.2/32\n").is_err());
+
+        let awg = "[Interface]\nPrivateKey = x\nJc = 4\nJmin = 40\nJmax = 70\n[Peer]\nEndpoint = 1.2.3.4:51820\n";
+        assert!(is_amnezia_conf(awg, Path::new("wg0.conf")));
+        assert!(!is_amnezia_conf(conf4, Path::new("wg0.conf")));
     }
 }

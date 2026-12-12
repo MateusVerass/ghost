@@ -93,6 +93,12 @@ check_env() {
         warn "opcional ausente: lyrebird (bridges)"
     fi
 
+    if command -v snowflake-client >/dev/null 2>&1 || [[ -x /usr/bin/snowflake-client ]]; then
+        ok "opcional:    snowflake-client (bridges WebRTC zero-config)"
+    else
+        warn "opcional ausente: snowflake-client (bridges WebRTC zero-config)"
+    fi
+
     for opt in macchanger proxychains4 wg-quick firefox; do
         if command -v "$opt" >/dev/null 2>&1 || [[ -x "/usr/sbin/$opt" ]]; then
             ok "opcional:    $opt"
@@ -100,6 +106,9 @@ check_env() {
             warn "opcional ausente: $opt"
         fi
     done
+    if command -v awg-quick >/dev/null 2>&1 || [[ -x /usr/bin/awg-quick ]]; then
+        ok "opcional:    awg-quick (AmneziaWG anti-DPI)"
+    fi
 
     if [[ -r /proc/sys/kernel/unprivileged_userns_clone ]]; then
         local u
@@ -130,6 +139,7 @@ install_deps() {
         run_root apt-get update -qq
         # lyrebird (bridges) e wireguard-tools (ghost vpn) podem variar por versão da distro
         run_root apt-get install -y tor iptables iproute2 macchanger proxychains4 wireguard-tools build-essential pkg-config
+        run_root apt-get install -y snowflake-client 2>/dev/null || warn "snowflake-client indisponível no apt desta distro"
         run_root apt-get install -y lyrebird 2>/dev/null || run_root apt-get install -y obfs4proxy 2>/dev/null || warn "nenhum plugin de bridge (lyrebird/obfs4proxy) disponível no apt"
     elif command -v pacman >/dev/null 2>&1; then
         run_root pacman -Sy --needed --noconfirm tor iptables iproute2 macchanger proxychains-ng wireguard-tools base-devel

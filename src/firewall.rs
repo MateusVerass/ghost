@@ -23,6 +23,8 @@ const CHAIN_FWD4: &str = "GHOST_FWD";
 const CHAIN_FWD6: &str = "GHOST_FWD6";
 const CHAIN_VPN4: &str = "GHOST_VPN4";
 const CHAIN_VPN6: &str = "GHOST_VPN6";
+const CHAIN_PANIC4: &str = "GHOST_PANIC4";
+const CHAIN_PANIC6: &str = "GHOST_PANIC6";
 
 fn resolve_bin(candidates: &[&'static str]) -> &'static str {
     for c in candidates {
@@ -255,6 +257,13 @@ fn forward_block_off() {
 pub fn killswitch_on(uid: u32, allow_lan: bool) -> Result<()> {
     require_root("killswitch on")?;
     let lan_target = if allow_lan { "ACCEPT" } else { "REJECT" };
+    let bypass_gid = crate::bypass::ensure_bypass_group().ok();
+    let bypass4 = bypass_gid
+        .map(|g| format!("-A {CHAIN_KS4} -m owner --gid-owner {g} -j ACCEPT\n"))
+        .unwrap_or_default();
+    let bypass6 = bypass_gid
+        .map(|g| format!("-A {CHAIN_KS6} -m owner --gid-owner {g} -j ACCEPT\n"))
+        .unwrap_or_default();
     let v4 = format!(
         "*filter\n\
          :{CHAIN_KS4} - [0:0]\n\
@@ -262,6 +271,7 @@ pub fn killswitch_on(uid: u32, allow_lan: bool) -> Result<()> {
          -A {CHAIN_KS4} -o lo -j ACCEPT\n\
          -A {CHAIN_KS4} -m addrtype --dst-type LOCAL -j ACCEPT\n\
          -A {CHAIN_KS4} -m owner --uid-owner {uid} -j ACCEPT\n\
+         {bypass4}\
          -A {CHAIN_KS4} -d 10.0.0.0/8 -j {lan_target}\n\
          -A {CHAIN_KS4} -d 172.16.0.0/12 -j {lan_target}\n\
          -A {CHAIN_KS4} -d 192.168.0.0/16 -j {lan_target}\n\
@@ -274,6 +284,7 @@ pub fn killswitch_on(uid: u32, allow_lan: bool) -> Result<()> {
          -F {CHAIN_KS6}\n\
          -A {CHAIN_KS6} -o lo -j ACCEPT\n\
          -A {CHAIN_KS6} -m owner --uid-owner {uid} -j ACCEPT\n\
+         {bypass6}\
          -A {CHAIN_KS6} -j DROP\n\
          COMMIT\n"
     );
@@ -384,6 +395,16 @@ pub fn transparent_on(uid: u32, trans_port: u16, dns_port: u16) -> Result<()> {
             "trans_port e dns_port precisam ser > 0 para o proxy transparente".into(),
         ));
     }
+    let bypass_gid = crate::bypass::ensure_bypass_group().ok();
+    let bypass_nat = bypass_gid
+        .map(|g| format!("-A {CHAIN_NAT} -m owner --gid-owner {g} -j RETURN\n"))
+        .unwrap_or_default();
+    let bypass_t4 = bypass_gid
+        .map(|g| format!("-A {CHAIN_T4} -m owner --gid-owner {g} -j ACCEPT\n"))
+        .unwrap_or_default();
+    let bypass_t6 = bypass_gid
+        .map(|g| format!("-A {CHAIN_T6} -m owner --gid-owner {g} -j ACCEPT\n"))
+        .unwrap_or_default();
 
     let v4_nat = format!(
         "*nat\n\
@@ -391,6 +412,7 @@ pub fn transparent_on(uid: u32, trans_port: u16, dns_port: u16) -> Result<()> {
          -F {CHAIN_NAT}\n\
          -A {CHAIN_NAT} -o lo -j RETURN\n\
          -A {CHAIN_NAT} -m owner --uid-owner {uid} -j RETURN\n\
+         {bypass_nat}\
          -A {CHAIN_NAT} -d 127.0.0.0/8 -j RETURN\n\
          -A {CHAIN_NAT} -d 10.0.0.0/8 -j RETURN\n\
          -A {CHAIN_NAT} -d 172.16.0.0/12 -j RETURN\n\
@@ -403,7 +425,7 @@ pub fn transparent_on(uid: u32, trans_port: u16, dns_port: u16) -> Result<()> {
          COMMIT\n"
     );
 
-    // Bloqueia UDP não-DNS (QUIC/WebRTC/STUN) e ICMP em IPv4 fora do Tor/local
+    // Bloqueia UDP não-DNS (QUIC/WebRTC/STUN) e ICMP em IPv4 fora do Tor/local/bypass
     let v4_filter = format!(
         "*filter\n\
          :{CHAIN_T4} - [0:0]\n\
@@ -411,6 +433,7 @@ pub fn transparent_on(uid: u32, trans_port: u16, dns_port: u16) -> Result<()> {
          -A {CHAIN_T4} -o lo -j ACCEPT\n\
          -A {CHAIN_T4} -m addrtype --dst-type LOCAL -j ACCEPT\n\
          -A {CHAIN_T4} -m owner --uid-owner {uid} -j ACCEPT\n\
+         {bypass_t4}\
          -A {CHAIN_T4} -p tcp -j ACCEPT\n\
          -A {CHAIN_T4} -j REJECT --reject-with icmp-admin-prohibited\n\
          COMMIT\n"
@@ -422,6 +445,7 @@ pub fn transparent_on(uid: u32, trans_port: u16, dns_port: u16) -> Result<()> {
          -F {CHAIN_T6}\n\
          -A {CHAIN_T6} -o lo -j ACCEPT\n\
          -A {CHAIN_T6} -m owner --uid-owner {uid} -j ACCEPT\n\
+         {bypass_t6}\
          -A {CHAIN_T6} -j DROP\n\
          COMMIT\n"
     );
@@ -451,6 +475,48 @@ pub fn transparent_off() -> Result<()> {
     Ok(())
 }
 
+/// Lockdown total de emergência (`sudo ghost panic`): bloqueia TODO tráfego
+/// IPv4 e IPv6 em INPUT, OUTPUT e FORWARD (exceto `lo`).
+pub fn panic_lockdown_on() -> Result<()> {
+    require_root("panic")?;
+    let p4 = format!(
+        "*filter\n\
+         :{CHAIN_PANIC4} - [0:0]\n\
+         -F {CHAIN_PANIC4}\n\
+         -A {CHAIN_PANIC4} -i lo -j ACCEPT\n\
+         -A {CHAIN_PANIC4} -o lo -j ACCEPT\n\
+         -A {CHAIN_PANIC4} -j DROP\n\
+         COMMIT\n"
+    );
+    let p6 = format!(
+        "*filter\n\
+         :{CHAIN_PANIC6} - [0:0]\n\
+         -F {CHAIN_PANIC6}\n\
+         -A {CHAIN_PANIC6} -i lo -j ACCEPT\n\
+         -A {CHAIN_PANIC6} -o lo -j ACCEPT\n\
+         -A {CHAIN_PANIC6} -j DROP\n\
+         COMMIT\n"
+    );
+    apply_restore(ipt_restore_bin(), &p4)?;
+    for hook in ["INPUT", "OUTPUT", "FORWARD"] {
+        ensure_jump_first_on(ipt_bin(), None, hook, CHAIN_PANIC4)?;
+    }
+    apply_restore(ipt6_restore_bin(), &p6)?;
+    for hook in ["INPUT", "OUTPUT", "FORWARD"] {
+        ensure_jump_first_on(ipt6_bin(), None, hook, CHAIN_PANIC6)?;
+    }
+    Ok(())
+}
+
+pub fn panic_lockdown_off() -> Result<()> {
+    require_root("off")?;
+    for hook in ["INPUT", "OUTPUT", "FORWARD"] {
+        remove_jump_on(ipt_bin(), None, hook, CHAIN_PANIC4);
+        remove_jump_on(ipt6_bin(), None, hook, CHAIN_PANIC6);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct State {
     /// `false` quando chamado sem root (não é possível ler iptables com segurança).
@@ -462,6 +528,7 @@ pub struct State {
     pub t6: bool,
     pub vpn4: bool,
     pub vpn6: bool,
+    pub panic: bool,
     /// Verdadeiro apenas quando AMBOS IPv4 e IPv6 estão ativos e com regras.
     pub killswitch: bool,
     /// Verdadeiro apenas quando NAT IPv4 + filter IPv4 + drop IPv6 estão ativos.
@@ -482,6 +549,7 @@ pub fn state() -> State {
     let t6 = chain_active(ipt6_bin(), None, CHAIN_T6);
     let vpn4 = chain_active(ipt_bin(), None, CHAIN_VPN4);
     let vpn6 = chain_active(ipt6_bin(), None, CHAIN_VPN6);
+    let panic = chain_active(ipt_bin(), None, CHAIN_PANIC4) || chain_active(ipt6_bin(), None, CHAIN_PANIC6);
     State {
         known: true,
         ks4,
@@ -491,6 +559,7 @@ pub fn state() -> State {
         t6,
         vpn4,
         vpn6,
+        panic,
         killswitch: ks4 && ks6,
         transparent: nat && t4 && t6,
         vpn: vpn4 && vpn6,

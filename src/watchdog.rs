@@ -114,18 +114,42 @@ fn pid_is_watchdog(pid: i32) -> bool {
     is_ghost && args.iter().any(|a| *a == "watchdog")
 }
 
+pub fn is_running() -> bool {
+    let Ok(pid_file) = pid_path() else { return false };
+    let Ok(raw) = fs::read_to_string(&pid_file) else { return false };
+    raw.trim().parse::<i32>().map(pid_is_watchdog).unwrap_or(false)
+}
+
 /// Loop principal. Nunca retorna em modo foreground.
-pub fn run(cfg: &Config, interval_secs: u64, keep_tor: bool) -> Result<()> {
+pub fn run(cfg: &Config, interval_secs: u64, keep_tor: bool, chaff: bool) -> Result<()> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
     let profile = Profile::current_default(cfg)?;
     let interval = Duration::from_secs(interval_secs.max(1));
     let mut warned_no_root = false;
+    let mut synced_clock = false;
     let mut last_stale: Option<Instant> = None;
     let mut spawned_tor: Option<Child> = None;
+    let use_chaff = chaff || cfg.chaff.enabled;
+    let chaff_stop = Arc::new(AtomicBool::new(false));
+    let _chaff_handle = if use_chaff {
+        Some(crate::chaff::spawn_background(
+            profile.socks_sock(),
+            cfg.chaff.min_ms,
+            cfg.chaff.max_ms,
+            chaff_stop.clone(),
+        ))
+    } else {
+        None
+    };
+
     log(&format!(
-        "watchdog iniciado · intervalo {}s · root={} · armed={}",
+        "watchdog iniciado · intervalo {}s · root={} · armed={} · daita_chaff={}",
         interval_secs,
         daemon::is_root(),
-        is_armed()
+        is_armed(),
+        use_chaff
     ));
     loop {
         // Colhe filho tor anterior se já encerrou (evita zumbis)
@@ -141,7 +165,7 @@ pub fn run(cfg: &Config, interval_secs: u64, keep_tor: bool) -> Result<()> {
             let st = firewall::state();
             if daemon::is_root() {
                 // st.killswitch exige AMBOS IPv4 (ks4) e IPv6 (ks6) ativos
-                if !st.killswitch {
+                if !st.killswitch && !st.panic {
                     match firewall::target_uid(profile.privileged)
                         .and_then(|u| firewall::killswitch_on(u, cfg.firewall.allow_lan))
                     {
@@ -169,14 +193,31 @@ pub fn run(cfg: &Config, interval_secs: u64, keep_tor: bool) -> Result<()> {
                     Err(e) => log(&format!("relançamento do tor falhou: {e}")),
                 }
             }
-        } else if let Ok(mut cc) = daemon::connect_control(cfg, &profile) {
-            if let Ok((p, s)) = cc.bootstrap() {
-                let due = last_stale
-                    .map(|t| t.elapsed() >= Duration::from_secs(60))
-                    .unwrap_or(true);
-                if p < 100 && due {
-                    log(&format!("bootstrap travado em {p}% ({s})"));
-                    last_stale = Some(Instant::now());
+        } else {
+            // Sincronização automática de relógio via HTTPS/Tor (evita falha de TLS sem NTP UDP)
+            if !synced_clock && daemon::is_root() && cfg.tor.socks_port != 0 {
+                synced_clock = true;
+                if let Ok(rep) = crate::timesync::sync(cfg, false) {
+                    if rep.skew_secs.abs() > 30 {
+                        match crate::timesync::sync(cfg, true) {
+                            Ok(r) => log(&format!(
+                                "relógio corrigido via consenso HTTPS/Tor (desvio era {:+}s)",
+                                r.skew_secs
+                            )),
+                            Err(e) => log(&format!("aviso time-sync: {e}")),
+                        }
+                    }
+                }
+            }
+            if let Ok(mut cc) = daemon::connect_control(cfg, &profile) {
+                if let Ok((p, s)) = cc.bootstrap() {
+                    let due = last_stale
+                        .map(|t| t.elapsed() >= Duration::from_secs(60))
+                        .unwrap_or(true);
+                    if p < 100 && due {
+                        log(&format!("bootstrap travado em {p}% ({s})"));
+                        last_stale = Some(Instant::now());
+                    }
                 }
             }
         }
@@ -187,7 +228,7 @@ pub fn run(cfg: &Config, interval_secs: u64, keep_tor: bool) -> Result<()> {
 
 /// Forka para background: adquire flock no pidfile (impede duplicatas),
 /// abre log sem seguir symlinks, redireciona saída e chama run().
-pub fn detach(cfg: &Config, interval_secs: u64, keep_tor: bool) -> Result<()> {
+pub fn detach(cfg: &Config, interval_secs: u64, keep_tor: bool, chaff: bool) -> Result<()> {
     let log_file = log_path()?;
     let pid_file = pid_path()?;
 
@@ -270,7 +311,7 @@ pub fn detach(cfg: &Config, interval_secs: u64, keep_tor: bool) -> Result<()> {
     let _ = write!(f, "{}", std::process::id());
     let _ = f.flush();
 
-    if let Err(e) = run(cfg, interval_secs, keep_tor) {
+    if let Err(e) = run(cfg, interval_secs, keep_tor, chaff) {
         log(&format!("watchdog encerrado: {e}"));
     }
     drop(f);

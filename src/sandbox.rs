@@ -72,6 +72,12 @@ pub struct RunOpts {
     pub hostname: Option<String>,
     /// Usa o HOME real (default: HOME tmpfs efêmero, descartado ao sair).
     pub keep_home: bool,
+    /// Encadeia `Tor → Proxy Limpo` automaticamente (evita bloqueios/CAPTCHAs de exit do Tor).
+    pub clean_exit: bool,
+    /// Proxy de saída limpa explícito (`socks5://...` ou `http://...`).
+    pub exit_proxy: Option<crate::chain::Proxy>,
+    /// Ativa ruído de cobertura anti-IA (DAITA) durante a sessão do sandbox.
+    pub chaff: bool,
     pub cmd: Vec<String>,
 }
 
@@ -123,6 +129,20 @@ pub fn run(cfg: &Config, opts: RunOpts) -> Result<i32> {
         )));
     }
 
+    // Resolve saída limpa (`Tor → Proxy Limpo`) se pedida na CLI ou na config
+    if opts.exit_proxy.is_none() && (opts.clean_exit || cfg.tor.clean_exit.is_some()) {
+        let p = crate::proxy::resolve_clean_exit(cfg)?;
+        eprintln!(
+            "[+] saída limpa ativa: Tor → {}://{}:{} (.onion continua direto no Tor)",
+            p.kind, p.host, p.port
+        );
+        opts.exit_proxy = Some(p);
+    }
+
+    // Token único por execução (Whonix-style stream isolation via IsolateSOCKSAuth):
+    // dois apps abertos ao mesmo tempo NUNCA compartilham o mesmo circuito/exit Tor.
+    let iso_token = format!("ghost-{:016x}", rand::thread_rng().gen::<u64>());
+
     let tmp = make_sandbox_dir()?;
     let hostname = opts
         .hostname
@@ -149,7 +169,7 @@ pub fn run(cfg: &Config, opts: RunOpts) -> Result<i32> {
     }
     if pid == 0 {
         unsafe { libc::close(plife[1]) };
-        let code = match sandbox_child(&opts, &socks_sock, &tmp, &hostname, plife[0]) {
+        let code = match sandbox_child(&opts, &socks_sock, &tmp, &hostname, &iso_token, plife[0]) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("[sandbox] {e}");
@@ -160,8 +180,18 @@ pub fn run(cfg: &Config, opts: RunOpts) -> Result<i32> {
     }
     unsafe { libc::close(plife[0]) };
 
-    // rotação automática de identidade enquanto o app roda
+    // rotação automática de identidade + ruído anti-IA (DAITA chaff) enquanto o app roda
     let stop = Arc::new(AtomicBool::new(false));
+    let chaff_handle = if opts.chaff || cfg.chaff.enabled {
+        Some(crate::chaff::spawn_background(
+            socks_sock.clone(),
+            cfg.chaff.min_ms,
+            cfg.chaff.max_ms,
+            stop.clone(),
+        ))
+    } else {
+        None
+    };
     let rotator = opts.rotate.map(|secs| {
         let stop = stop.clone();
         let cfg = cfg.clone();
@@ -188,6 +218,9 @@ pub fn run(cfg: &Config, opts: RunOpts) -> Result<i32> {
     stop.store(true, Ordering::Relaxed);
     if let Some(t) = rotator {
         let _ = t.join();
+    }
+    if let Some(ch) = chaff_handle {
+        let _ = ch.join();
     }
     let _ = std::fs::remove_dir_all(&tmp);
     let es = std::process::ExitStatus::from_raw(status);
@@ -249,6 +282,7 @@ fn sandbox_child(
     socks_sock: &Path,
     tmp: &Path,
     hostname: &str,
+    iso_token: &str,
     parent_life: i32,
 ) -> Result<i32> {
     let as_root = unsafe { libc::geteuid() == 0 };
@@ -318,7 +352,7 @@ fn sandbox_child(
                 libc::_exit(0);
             });
         }
-        relay(socks_sock, opts.tls_only);
+        relay(socks_sock, opts.tls_only, iso_token, opts.exit_proxy.clone());
         unsafe { libc::_exit(0) };
     }
     unsafe { libc::close(life[0]) }; // setup fica só com a ponta de escrita
@@ -1128,21 +1162,30 @@ fn looks_like_tls_hello(b: &[u8; 3]) -> bool {
     b[0] == 0x16 && b[1] == 0x03 && (0x00..=0x04).contains(&b[2])
 }
 
-/// Relay ciente de SOCKS5 com política: lê saudação, suporta auth RFC 1929
-/// (IsolateSOCKSAuth), valida CONNECT (porta TLS + ClientHello ou .onion).
-fn enforce_and_pipe(mut client: TcpStream, socks: &Path) -> std::io::Result<()> {
+fn socks5_ok_reply() -> [u8; 10] {
+    [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+}
+
+/// Relay SOCKS5 com:
+/// 1) Isolamento automático de circuito por execução (`iso_token` via RFC 1929 `IsolateSOCKSAuth`);
+/// 2) Saída limpa opcional (`Tor → exit_proxy → destino`) para clearnet (mantendo `.onion` direto no Tor);
+/// 3) Política `--tls-only` (porta TLS + inspeção real de `TLS ClientHello`).
+fn handle_socks5_conn(
+    mut client: TcpStream,
+    socks: &Path,
+    tls_only: bool,
+    iso_token: &str,
+    exit_proxy: Option<&crate::chain::Proxy>,
+) -> std::io::Result<()> {
     let _ = client.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = client.set_write_timeout(Some(Duration::from_secs(15)));
     let greet = read_socks5_greeting(&mut client)?;
-    let mut upstream = UnixStream::connect(socks)?;
-    let _ = upstream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = upstream.set_write_timeout(Some(Duration::from_secs(15)));
-    upstream.write_all(&greet)?;
-    let mut sel = [0u8; 2];
-    upstream.read_exact(&mut sel)?;
-    client.write_all(&sel)?;
-    if sel[1] == 0x02 {
-        // RFC 1929 user/pass subnegotiation (usado pelo Tor p/ IsolateSOCKSAuth)
+    let client_methods = &greet[2..];
+
+    // Se o próprio cliente ofereceu RFC 1929 (0x02, ex.: isolamento por aba do Firefox),
+    // lemos a sub-credencial dele e combinamos com `iso_token` para preservar AMBOS os isolamentos!
+    let sub_key = if client_methods.contains(&0x02) {
+        client.write_all(&[0x05, 0x02])?;
         let mut ver_ulen = [0u8; 2];
         client.read_exact(&mut ver_ulen)?;
         let mut uname = vec![0u8; ver_ulen[1] as usize];
@@ -1151,40 +1194,67 @@ fn enforce_and_pipe(mut client: TcpStream, socks: &Path) -> std::io::Result<()> 
         client.read_exact(&mut plen)?;
         let mut passwd = vec![0u8; plen[0] as usize];
         client.read_exact(&mut passwd)?;
-        let mut auth_msg = Vec::with_capacity(3 + uname.len() + passwd.len());
-        auth_msg.extend_from_slice(&ver_ulen);
-        auth_msg.extend_from_slice(&uname);
-        auth_msg.push(plen[0]);
-        auth_msg.extend_from_slice(&passwd);
-        upstream.write_all(&auth_msg)?;
-        let mut auth_rep = [0u8; 2];
-        upstream.read_exact(&mut auth_rep)?;
-        client.write_all(&auth_rep)?;
-        if auth_rep[1] != 0x00 {
-            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "auth socks5 falhou"));
-        }
-    } else if sel[1] != 0x00 {
+        client.write_all(&[0x01, 0x00])?;
+        let mut s = format!("{}:{}", String::from_utf8_lossy(&uname), String::from_utf8_lossy(&passwd));
+        s.truncate(200);
+        if s.is_empty() { "app".to_string() } else { s }
+    } else if client_methods.contains(&0x00) {
+        client.write_all(&[0x05, 0x00])?;
+        "app".to_string()
+    } else {
+        client.write_all(&[0x05, 0xFF])?;
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "método auth socks5 não suportado"));
-    }
+    };
 
     let (cmd, host, port, req) = read_socks5_request(&mut client)?;
-    if !tls_policy_allows(cmd, &host, port) {
+    if tls_only && !tls_policy_allows(cmd, &host, port) {
         client.write_all(&socks5_rule_error())?;
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!("BLOQUEADO {host}:{port} — só portas TLS e .onion"),
         ));
     }
-    upstream.write_all(&req)?;
-    let rep = read_socks5_reply_bytes(&mut upstream)?;
-    client.write_all(&rep)?;
-    if rep[1] != 0x00 {
-        return Ok(()); // tor recusou; nada a tunelar
+
+    let mut upstream = UnixStream::connect(socks)?;
+    let _ = upstream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = upstream.set_write_timeout(Some(Duration::from_secs(15)));
+    crate::proxy::tor_socks5_hello_isolated(&mut upstream, iso_token, &sub_key)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+
+    let is_onion = is_onion_host(&host);
+    if cmd == 0x01 && !is_onion {
+        if let Some(proxy) = exit_proxy {
+            // Cadeia limpa: App → Tor (circuit isolado) → Proxy Limpo → Destino
+            if let Err(e) = crate::proxy::tor_socks5_connect(&mut upstream, &proxy.host, proxy.port)
+                .and_then(|_| crate::proxy::proxy_connect(proxy, &mut upstream, &host, port))
+            {
+                let _ = client.write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    format!("saída limpa ({}:{}) falhou p/ {host}:{port}: {e}", proxy.host, proxy.port),
+                ));
+            }
+            client.write_all(&socks5_ok_reply())?;
+        } else {
+            upstream.write_all(&req)?;
+            let rep = read_socks5_reply_bytes(&mut upstream)?;
+            client.write_all(&rep)?;
+            if rep[1] != 0x00 {
+                return Ok(());
+            }
+        }
+    } else {
+        // .onion ou RESOLVE (0xF0/0xF1): direto pelo Tor
+        upstream.write_all(&req)?;
+        let rep = read_socks5_reply_bytes(&mut upstream)?;
+        client.write_all(&rep)?;
+        if rep[1] != 0x00 {
+            return Ok(());
+        }
     }
 
-    // Em CONNECT para clearnet (não-.onion), exige TLS ClientHello real nos
-    // primeiros bytes — bloqueia HTTP puro ou protocolos em texto claro na porta 443.
-    if cmd == 0x01 && !is_onion_host(&host) {
+    // Em CONNECT para clearnet (não-.onion) com tls_only, exige TLS ClientHello real
+    if tls_only && cmd == 0x01 && !is_onion {
         let mut first = [0u8; 3];
         client.read_exact(&mut first)?;
         if !looks_like_tls_hello(&first) {
@@ -1196,7 +1266,6 @@ fn enforce_and_pipe(mut client: TcpStream, socks: &Path) -> std::io::Result<()> 
         upstream.write_all(&first)?;
     }
 
-    // Remove timeouts curtos de handshake antes do pipe contínuo
     let _ = client.set_read_timeout(None);
     let _ = client.set_write_timeout(None);
     let _ = upstream.set_read_timeout(None);
@@ -1207,9 +1276,17 @@ fn enforce_and_pipe(mut client: TcpStream, socks: &Path) -> std::io::Result<()> 
 const MAX_RELAY_CONNS: usize = 128;
 
 /// Relay que vive DENTRO da netns: é a única "porta" para o tor.
-fn relay(socks_sock: &Path, tls_only: bool) {
+fn relay(
+    socks_sock: &Path,
+    tls_only: bool,
+    iso_token: &str,
+    exit_proxy: Option<crate::chain::Proxy>,
+) {
     let socks = Arc::new(socks_sock.to_path_buf());
     let socks_tcp = socks.clone();
+    let iso = Arc::new(iso_token.to_string());
+    let iso_tcp = iso.clone();
+    let exit_proxy = Arc::new(exit_proxy);
 
     // deveres de init (PID 1 do pid ns): colher órfãos sem sair em ECHILD/EINTR
     thread::spawn(|| loop {
@@ -1220,7 +1297,7 @@ fn relay(socks_sock: &Path, tls_only: bool) {
         }
     });
 
-    // TCP 9050 → tor SOCKS (unix)
+    // TCP 9050 → tor SOCKS (unix) com isolamento por execução + saída limpa opcional
     let active_tcp = Arc::new(AtomicUsize::new(0));
     let t = thread::spawn(move || {
         let listener = match TcpListener::bind(SANDBOX_SOCKS) {
@@ -1238,6 +1315,8 @@ fn relay(socks_sock: &Path, tls_only: bool) {
             active_tcp.fetch_add(1, Ordering::Relaxed);
             let active = active_tcp.clone();
             let socks = socks_tcp.clone();
+            let iso = iso_tcp.clone();
+            let ep = exit_proxy.clone();
             thread::spawn(move || {
                 struct Guard(Arc<AtomicUsize>);
                 impl Drop for Guard {
@@ -1246,22 +1325,22 @@ fn relay(socks_sock: &Path, tls_only: bool) {
                     }
                 }
                 let _g = Guard(active);
-                if tls_only {
-                    if let Err(e) = enforce_and_pipe(client, socks.as_path()) {
-                        if e.kind() != std::io::ErrorKind::UnexpectedEof {
-                            eprintln!("[tls-only] {e}");
-                        }
+                if let Err(e) = handle_socks5_conn(
+                    client,
+                    socks.as_path(),
+                    tls_only,
+                    iso.as_str(),
+                    ep.as_ref().as_ref(),
+                ) {
+                    if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                        eprintln!("[relay] {e}");
                     }
-                } else if let Ok(upstream) = UnixStream::connect(socks.as_path()) {
-                    let _ = pipe_tcp_unix(client, upstream);
-                } else {
-                    eprintln!("[relay] tor socks indisponível");
                 }
             });
         }
     });
 
-    // UDP 53 → resolução do tor (extensão SOCKS5 RESOLVE, feita no exit node)
+    // UDP 53 → resolução do tor (extensão SOCKS5 RESOLVE, isolada por execução)
     let udp = match UdpSocket::bind("127.0.0.1:53") {
         Ok(u) => u,
         Err(e) => {
@@ -1283,10 +1362,11 @@ fn relay(socks_sock: &Path, tls_only: bool) {
             Err(_) => break,
         };
         let socks = socks.clone();
+        let iso = iso.clone();
         active_dns.fetch_add(1, Ordering::Relaxed);
         let active = active_dns.clone();
         thread::spawn(move || {
-            let reply = dns_answer(socks.as_path(), &query)
+            let reply = dns_answer(socks.as_path(), &query, iso.as_str())
                 .unwrap_or_else(|| dns_error_response(&query, 2)); // SERVFAIL
             let _ = udp.send_to(&reply, peer);
             active.fetch_sub(1, Ordering::Relaxed);
@@ -1295,15 +1375,15 @@ fn relay(socks_sock: &Path, tls_only: bool) {
     let _ = t.join();
 }
 
-/// Responde uma query DNS usando o tor:
+/// Responde uma query DNS usando o tor (com circuito isolado pelo `iso_token`):
 ///  - A/AAAA → extensão SOCKS5 RESOLVE (CMD 0xF0): o EXIT NODE resolve; `.onion` vira IP virtual.
 ///  - outros tipos → DNS-over-TCP a um resolver público explícito (9.9.9.9) ATRAVÉS do tor.
-fn dns_answer(socks_sock: &Path, query: &[u8]) -> Option<Vec<u8>> {
+fn dns_answer(socks_sock: &Path, query: &[u8], iso_token: &str) -> Option<Vec<u8>> {
     let (qname, qtype, _qend) = parse_question(query)?;
     let mut s = UnixStream::connect(socks_sock).ok()?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(8)));
-    crate::proxy::tor_socks5_hello(&mut s).ok()?;
+    crate::proxy::tor_socks5_hello_isolated(&mut s, iso_token, "dns").ok()?;
 
     if qtype == 1 || qtype == 28 {
         let hb = qname.as_bytes();

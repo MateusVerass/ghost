@@ -9,6 +9,8 @@
 //!   proxychains4 -f ~/.config/ghost/proxychains.conf <app>
 
 mod bridges;
+mod bypass;
+mod chaff;
 mod chain;
 mod cli;
 mod config;
@@ -18,10 +20,12 @@ mod firewall;
 mod mac;
 mod net;
 mod panel;
+mod panic;
 mod persona;
 mod proxy;
 mod sandbox;
 mod service;
+mod timesync;
 mod tor;
 mod vpn;
 mod watchdog;
@@ -143,16 +147,18 @@ fn run(cmd: &Command, cfg: &mut Config) -> Result<()> {
         Command::TorForeground => service::tor_foreground(cfg),
         Command::Relay { listen, upstream } => sandbox::relay_listen(cfg, listen, upstream),
         Command::Bridges { action } => cmd_bridges(cfg, action),
-        Command::Watchdog { interval, detach, stop, keep_tor } => {
+        Command::Watchdog { interval, detach, stop, keep_tor, chaff } => {
             if *stop {
                 return watchdog::stop();
             }
             if *detach {
-                return watchdog::detach(cfg, *interval, *keep_tor);
+                return watchdog::detach(cfg, *interval, *keep_tor, *chaff);
             }
-            watchdog::run(cfg, *interval, *keep_tor)
+            watchdog::run(cfg, *interval, *keep_tor, *chaff)
         }
-        Command::Service { system, allow_lan, action } => cmd_service(*system, *allow_lan, action),
+        Command::Service { system, allow_lan, chaff, vpn, action } => {
+            cmd_service(*system, *allow_lan, *chaff, vpn.as_deref(), action)
+        }
         Command::Start { system, transparent, killswitch, allow_lan } => {
             cmd_start(cfg, *system, *transparent, *killswitch, *allow_lan || cfg.firewall.allow_lan)
         }
@@ -179,21 +185,34 @@ fn run(cmd: &Command, cfg: &mut Config) -> Result<()> {
             Ok(())
         }
         Command::Panel { theme, compact } => panel::run(cfg, theme.as_deref(), *compact),
-        Command::On { no_transparent, no_killswitch, allow_lan } => {
-            cmd_on(cfg, !*no_transparent, *no_killswitch, *allow_lan || cfg.firewall.allow_lan)
+        Command::On { no_transparent, no_killswitch, allow_lan, chaff } => {
+            cmd_on(
+                cfg,
+                !*no_transparent,
+                *no_killswitch,
+                *allow_lan || cfg.firewall.allow_lan,
+                *chaff || cfg.chaff.enabled,
+            )
         }
         Command::Off => cmd_off(cfg),
-        Command::Firefox { args } => {
+        Command::Bypass { cmd } => bypass::exec_bypass(cmd),
+        Command::TimeSync { apply } => cmd_timesync(cfg, *apply),
+        Command::Panic => panic::execute(cfg),
+        Command::Firefox { persona, clean_exit, exit_proxy, chaff, args } => {
+            let ep = exit_proxy.as_deref().map(chain::Proxy::parse).transpose()?;
             let code = sandbox::run(
                 cfg,
                 sandbox::RunOpts {
-                    persona: None,
+                    persona: persona.clone(),
                     no_gui: args.iter().any(|a| a == "--headless"),
                     tls_only: true,
                     firefox: true,
                     rotate: None,
                     hostname: None,
                     keep_home: env_flag_enabled("GHOST_SANDBOX_KEEP_HOME"),
+                    clean_exit: *clean_exit,
+                    exit_proxy: ep,
+                    chaff: *chaff,
                     cmd: args.clone(),
                 },
             )?;
@@ -202,18 +221,32 @@ fn run(cmd: &Command, cfg: &mut Config) -> Result<()> {
             }
             Ok(())
         }
-        Command::Run { persona, rotate, hostname, keep_home, no_gui, allow_plain, cmd } => {
+        Command::Run {
+            persona,
+            rotate,
+            hostname,
+            keep_home,
+            no_gui,
+            allow_plain,
+            clean_exit,
+            exit_proxy,
+            chaff,
+            cmd,
+        } => {
+            let ep = exit_proxy.as_deref().map(chain::Proxy::parse).transpose()?;
             let code = sandbox::run(
                 cfg,
                 sandbox::RunOpts {
                     persona: persona.clone(),
                     no_gui: *no_gui,
                     firefox: false,
-                    // padrão seguro: só TLS + .onion; --allow-plain desliga
                     tls_only: !*allow_plain,
                     rotate: *rotate,
                     hostname: hostname.clone(),
                     keep_home: *keep_home,
+                    clean_exit: *clean_exit,
+                    exit_proxy: ep,
+                    chaff: *chaff,
                     cmd: cmd.clone(),
                 },
             )?;
@@ -239,12 +272,12 @@ fn run(cmd: &Command, cfg: &mut Config) -> Result<()> {
 /// `ghost on`: um comando pra ficar pronto. Com sudo: tor como debian-tor,
 /// kill switch forte + watchdog armado (+ transparente opcional). Sem sudo:
 /// tor do usuário e o aviso do que falta root.
-fn cmd_on(cfg: &Config, transparent: bool, no_killswitch: bool, allow_lan: bool) -> Result<()> {
+fn cmd_on(cfg: &Config, transparent: bool, no_killswitch: bool, allow_lan: bool, chaff: bool) -> Result<()> {
     let profile = default_profile(cfg)?;
     println!("[*] ghost on · modo {}", if profile.privileged { "privilegiado (sudo)" } else { "usuário" });
 
-    // com sudo, uma instância de usuário segurando as portas atrapalha: encerra
     if profile.privileged {
+        let _ = firewall::panic_lockdown_off();
         let user_profile = Profile::default_user(cfg)?;
         if daemon::is_running(&user_profile) {
             println!("[i] encerrando instância de usuário (portas compartilhadas)...");
@@ -281,8 +314,13 @@ fn cmd_on(cfg: &Config, transparent: bool, no_killswitch: bool, allow_lan: bool)
         if let Err(e) = sandbox::ensure_priv_relay(cfg) {
             println!("[!] relay pro usuário: {e}");
         }
-        if !no_killswitch {
-            println!("[i] mantenha o watchdog em background: sudo ghost watchdog --detach");
+        // Sobe automaticamente o watchdog em background (auto-cura + time-sync + DAITA chaff)
+        // quando não estamos dentro de um serviço systemd (que já tem ghost-watchdog.service).
+        if (!no_killswitch || chaff)
+            && !watchdog::is_running()
+            && std::env::var_os("INVOCATION_ID").is_none()
+        {
+            let _ = watchdog::detach(cfg, 5, false, chaff);
         }
     }
     if !profile.privileged {
@@ -322,6 +360,7 @@ fn cmd_on(cfg: &Config, transparent: bool, no_killswitch: bool, allow_lan: bool)
 fn cmd_off(cfg: &Config) -> Result<()> {
     let is_root = daemon::is_root();
     if is_root {
+        let _ = firewall::panic_lockdown_off();
         let _ = firewall::transparent_off();
         let _ = firewall::killswitch_off();
         if vpn::load_state().is_some() {
@@ -330,8 +369,10 @@ fn cmd_off(cfg: &Config) -> Result<()> {
             let _ = firewall::vpn_killswitch_off();
         }
         let _ = watchdog::arm(false);
-        println!("[+] regras removidas · watchdog desarmado");
+        let _ = watchdog::stop();
+        println!("[+] regras removidas · watchdog encerrado");
     } else {
+        let _ = watchdog::stop();
         println!("[i] regras de sistema e tor privilegiado precisam de root: sudo ghost off");
     }
     stop_any_running(cfg)?;
@@ -635,7 +676,7 @@ fn cmd_chain(cfg: &Config, entries: &[String], mode: &str, tor_first: bool, chai
 fn cmd_bridges(cfg: &mut Config, action: &cli::BridgeAction) -> Result<()> {
     use cli::BridgeAction as B;
     match action {
-        B::Enable { lines } => bridges::install(cfg, lines),
+        B::Enable { snowflake, lines } => bridges::install(cfg, lines, *snowflake),
         B::Disable => bridges::disable(cfg),
         B::Status => {
             print!("{}", bridges::status(cfg)?);
@@ -649,16 +690,42 @@ fn cmd_bridges(cfg: &mut Config, action: &cli::BridgeAction) -> Result<()> {
     }
 }
 
-fn cmd_service(system: bool, allow_lan: bool, action: &cli::ServiceAction) -> Result<()> {
+fn cmd_service(
+    system: bool,
+    allow_lan: bool,
+    chaff: bool,
+    vpn_conf: Option<&str>,
+    action: &cli::ServiceAction,
+) -> Result<()> {
     use cli::ServiceAction as S;
     match action {
-        S::Install => service::install(system, allow_lan),
+        S::Install => service::install(system, allow_lan, chaff, vpn_conf),
         S::Remove => service::remove(system),
         S::Status => {
             print!("{}", service::status(system)?);
             Ok(())
         }
     }
+}
+
+fn cmd_timesync(cfg: &Config, apply: bool) -> Result<()> {
+    println!("[*] consultando 5 fontes HTTPS independentes via Tor (consenso mediana)...");
+    let rep = timesync::sync(cfg, apply)?;
+    for (src, ts) in &rep.samples {
+        println!("    {src:<32} → {ts}");
+    }
+    println!(
+        "[+] mediana UTC: {} · relógio local: {} · desvio: {:+}s",
+        rep.median_unix, rep.local_unix, rep.skew_secs
+    );
+    if rep.applied {
+        println!("[+] relógio do sistema ajustado via clock_settime ✓");
+    } else if rep.skew_secs.abs() > 15 {
+        println!("[!] desvio > 15s detectado — para corrigir: sudo ghost time-sync --apply");
+    } else {
+        println!("[+] relógio preciso ✓");
+    }
+    Ok(())
 }
 
 fn cmd_vpn(cfg: &Config, action: &cli::VpnAction) -> Result<()> {

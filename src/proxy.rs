@@ -205,6 +205,38 @@ fn read_exact<S: Read>(s: &mut S, buf: &mut [u8]) -> Result<()> {
     s.read_exact(buf).map_err(|e| GhostError::Net(format!("leitura: {e}")))
 }
 
+/// Handshake SOCKS5 com auth RFC 1929 para `IsolateSOCKSAuth` do Tor:
+/// credenciais distintas forçam o Tor a usar circuitos/exits separados por app.
+pub fn tor_socks5_hello_isolated<S: Read + Write>(s: &mut S, user: &str, pass: &str) -> Result<()> {
+    let ub = user.as_bytes();
+    let pb = pass.as_bytes();
+    if ub.is_empty() || ub.len() > 255 || pb.is_empty() || pb.len() > 255 {
+        return tor_socks5_hello(s);
+    }
+    s.write_all(&[0x05, 0x01, 0x02])?;
+    let mut r = [0u8; 2];
+    read_exact(s, &mut r)?;
+    if r == [0x05, 0x00] {
+        return Ok(());
+    }
+    if r != [0x05, 0x02] {
+        return Err(GhostError::Net(format!("tor socks5 recusou IsolateSOCKSAuth ({:?})", r)));
+    }
+    let mut auth = Vec::with_capacity(3 + ub.len() + pb.len());
+    auth.push(0x01);
+    auth.push(ub.len() as u8);
+    auth.extend_from_slice(ub);
+    auth.push(pb.len() as u8);
+    auth.extend_from_slice(pb);
+    s.write_all(&auth)?;
+    let mut ok = [0u8; 2];
+    read_exact(s, &mut ok)?;
+    if ok != [0x01, 0x00] {
+        return Err(GhostError::Net("tor socks5 recusou credencial IsolateSOCKSAuth".into()));
+    }
+    Ok(())
+}
+
 /// Handshake SOCKS5 sem auth com o tor local (TCP ou unix socket).
 pub fn tor_socks5_hello<S: Read + Write>(s: &mut S) -> Result<()> {
     s.write_all(&[0x05, 0x01, 0x00])?;
@@ -267,7 +299,7 @@ fn read_socks5_reply<S: Read>(s: &mut S) -> Result<()> {
 }
 
 /// Handshake + CONNECT no proxy candidato (dentro do túnel do tor).
-fn proxy_connect<S: Read + Write>(p: &Proxy, s: &mut S, host: &str, port: u16) -> Result<()> {
+pub fn proxy_connect<S: Read + Write>(p: &Proxy, s: &mut S, host: &str, port: u16) -> Result<()> {
     match p.kind {
         ProxyKind::Socks5 => {
             let creds = p.user.as_ref().map(|_| p.pass.clone().unwrap_or_default());
@@ -583,6 +615,63 @@ pub fn write_outputs(cfg: &Config, run: &RunResult, top: usize) -> Result<Output
         crate::chain::generate(cfg, std::slice::from_ref(p), &ChainOpts { tor_first: true, mode: ChainMode::Strict, chain_len: 2 }, Some(per_proxy_dir.join(name)))?;
     }
     Ok(Outputs { list, best_conf, per_proxy_dir })
+}
+
+/// Seleciona automaticamente um proxy de saída limpa funcional (`Tor → Proxy → Site`)
+/// para contornar bloqueios/CAPTCHAs de exits do Tor:
+/// 1) `cfg.tor.clean_exit` se definido na config;
+/// 2) primeiro proxy vivo salvo em `~/.config/ghost/proxies.txt`;
+/// 3) busca e valida automaticamente um lote rápido via Tor e salva em `proxies.txt`.
+pub fn resolve_clean_exit(cfg: &Config) -> Result<Proxy> {
+    if let Some(ref url) = cfg.tor.clean_exit {
+        return Proxy::parse(url);
+    }
+    if cfg.tor.socks_port == 0 {
+        return Err(GhostError::Config(
+            "tor.socks_port = 0; informe `--exit-proxy URL` para usar saída limpa sem TCP SOCKS".into(),
+        ));
+    }
+    let saved_path = config::config_dir()?.join("proxies.txt");
+    if let Ok(raw) = std::fs::read_to_string(&saved_path) {
+        for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if let Ok(p) = Proxy::parse(line) {
+                let cand = Candidate { proxy: p.clone(), country: None, org: None };
+                if check_candidate(&cand, cfg.tor.socks_port, Duration::from_secs(6)).is_ok() {
+                    return Ok(p);
+                }
+            }
+        }
+    }
+    eprintln!("[*] buscando saída limpa funcional via Tor (anti-bloqueio Cloudflare/sites)...");
+    let fast_filters = Filters {
+        protocol: Some(ProxyKind::Socks5),
+        limit: 60,
+        workers: 24,
+        timeout: Duration::from_secs(6),
+        ..Default::default()
+    };
+    let res = match run(cfg, &fast_filters) {
+        Ok(r) if !r.validated.is_empty() => r,
+        _ => {
+            let any_proto = Filters {
+                protocol: None,
+                limit: 80,
+                workers: 24,
+                timeout: Duration::from_secs(7),
+                ..Default::default()
+            };
+            run(cfg, &any_proto)?
+        }
+    };
+    let best = res
+        .validated
+        .first()
+        .ok_or_else(|| GhostError::Net("nenhuma saída limpa funcional encontrada agora — tente novamente ou passe `--exit-proxy URL`".into()))?
+        .cand
+        .proxy
+        .clone();
+    let _ = write_outputs(cfg, &res, 5);
+    Ok(best)
 }
 
 #[cfg(test)]

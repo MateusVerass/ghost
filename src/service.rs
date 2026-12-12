@@ -125,10 +125,32 @@ fn systemctl_sys(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-fn system_main_unit(bin: &str, allow_lan: bool) -> String {
+fn system_main_unit(bin: &str, allow_lan: bool, chaff: bool, vpn_conf: Option<&str>) -> Result<String> {
     let qbin = systemd_quote(bin);
     let lan = if allow_lan { " --allow-lan" } else { "" };
-    format!(
+    let chaff_flag = if chaff { " --chaff" } else { "" };
+    if let Some(conf) = vpn_conf {
+        let canon = fs::canonicalize(conf).map_err(|e| GhostError::IoContext {
+            ctx: format!("validar arquivo VPN {conf}"),
+            source: e,
+        })?;
+        let qconf = systemd_quote(&canon.to_string_lossy());
+        return Ok(format!(
+            "[Unit]\n\
+             Description=ghost — VPN WireGuard/AmneziaWG + Tor pronto para VPN->Tor no boot\n\
+             After=network-online.target\n\
+             Wants=network-online.target\n\n\
+             [Service]\n\
+             Type=oneshot\n\
+             RemainAfterExit=yes\n\
+             ExecStart={qbin} vpn up {qconf}{lan}\n\
+             ExecStartPost={qbin} start\n\
+             ExecStop={qbin} off\n\n\
+             [Install]\n\
+             WantedBy=multi-user.target\n"
+        ));
+    }
+    Ok(format!(
         "[Unit]\n\
          Description=ghost — VPN/túnel Tor transparente + kill switch no boot\n\
          After=network-online.target\n\
@@ -136,23 +158,25 @@ fn system_main_unit(bin: &str, allow_lan: bool) -> String {
          [Service]\n\
          Type=oneshot\n\
          RemainAfterExit=yes\n\
-         ExecStart={qbin} on{lan}\n\
+         ExecStart={qbin} on{lan}{chaff_flag}\n\
          ExecStop={qbin} off\n\n\
          [Install]\n\
          WantedBy=multi-user.target\n"
-    )
+    ))
 }
 
-fn system_watchdog_unit(bin: &str) -> String {
+fn system_watchdog_unit(bin: &str, chaff: bool, keep_tor: bool) -> String {
     let qbin = systemd_quote(bin);
+    let chaff_flag = if chaff { " --chaff" } else { "" };
+    let kt_flag = if keep_tor { " --keep-tor" } else { "" };
     format!(
         "[Unit]\n\
-         Description=ghost — watchdog de sistema (rearma kill switch e relança Tor)\n\
+         Description=ghost — watchdog de sistema (rearma kill switch, time-sync e DAITA chaff)\n\
          After=ghost.service\n\
          Requires=ghost.service\n\n\
          [Service]\n\
          Type=simple\n\
-         ExecStart={qbin} watchdog --interval 5\n\
+         ExecStart={qbin} watchdog --interval 5{kt_flag}{chaff_flag}\n\
          Restart=always\n\
          RestartSec=3\n\n\
          [Install]\n\
@@ -160,15 +184,17 @@ fn system_watchdog_unit(bin: &str) -> String {
     )
 }
 
-pub fn install(system: bool, allow_lan: bool) -> Result<()> {
+pub fn install(system: bool, allow_lan: bool, chaff: bool, vpn_conf: Option<&str>) -> Result<()> {
     if system {
         if !crate::tor::daemon::is_root() {
             return Err(GhostError::Privilege("service install --system".into()));
         }
         let dir = Path::new(SYS_UNIT_DIR);
         let bin = ghost_bin()?;
-        fs::write(dir.join(SYS_UNIT_MAIN), system_main_unit(&bin, allow_lan)).map_err(GhostError::Io)?;
-        fs::write(dir.join(SYS_UNIT_WD), system_watchdog_unit(&bin)).map_err(GhostError::Io)?;
+        let main_u = system_main_unit(&bin, allow_lan, chaff, vpn_conf)?;
+        let wd_u = system_watchdog_unit(&bin, chaff, vpn_conf.is_some());
+        fs::write(dir.join(SYS_UNIT_MAIN), main_u).map_err(GhostError::Io)?;
+        fs::write(dir.join(SYS_UNIT_WD), wd_u).map_err(GhostError::Io)?;
         systemctl_sys(&["daemon-reload"])?;
         systemctl_sys(&["enable", "--now", SYS_UNIT_MAIN])?;
         systemctl_sys(&["enable", "--now", SYS_UNIT_WD])?;

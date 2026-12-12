@@ -51,6 +51,10 @@ pub struct TorSection {
     /// para não reduzir demais a entropia de relays disponíveis.
     #[serde(default)]
     pub exclude_nodes: Vec<String>,
+    /// Proxy de saída limpa padrão opcional (`socks5://host:port` ou `http://host:port`)
+    /// para evitar bloqueios/CAPTCHAs de exits públicos do Tor no sandbox.
+    #[serde(default)]
+    pub clean_exit: Option<String>,
 }
 
 impl Drop for TorSection {
@@ -93,6 +97,39 @@ impl Default for TorSection {
             exit_countries: Vec::new(),
             exclude_exit_countries: Vec::new(),
             exclude_nodes: Vec::new(),
+            clean_exit: None,
+        }
+    }
+}
+
+/// Ruído de cobertura anti-IA (inspirado em Mullvad DAITA) dentro do túnel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChaffSection {
+    /// Envia rajadas leves e aleatórias pelo túnel para mascarar timing/volume.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Intervalo mínimo entre rajadas (ms).
+    #[serde(default = "default_chaff_min")]
+    pub min_ms: u64,
+    /// Intervalo máximo entre rajadas (ms).
+    #[serde(default = "default_chaff_max")]
+    pub max_ms: u64,
+}
+
+fn default_chaff_min() -> u64 {
+    4000
+}
+fn default_chaff_max() -> u64 {
+    18000
+}
+
+impl Default for ChaffSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_ms: default_chaff_min(),
+            max_ms: default_chaff_max(),
         }
     }
 }
@@ -117,6 +154,8 @@ pub struct Config {
     pub ui: UiSection,
     #[serde(default)]
     pub firewall: FirewallSection,
+    #[serde(default)]
+    pub chaff: ChaffSection,
 }
 
 /// Aparência do painel.
@@ -144,12 +183,16 @@ fn default_theme() -> String {
 /// Bridges (transportes plugáveis). Linhas no formato torrc sem o prefixo "Bridge ":
 /// `obfs4 IP:PORT FINGERPRINT cert=... iat-mode=0`
 /// `webtunnel IP:PORT FINGERPRINT url=https://... ver=0.0.2`
+/// Ou `snowflake = true` para WebRTC zero-config (sem precisar colar linhas).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct BridgesSection {
     /// Ligado/desligado sem perder as linhas salvas.
     #[serde(default)]
     pub enabled: bool,
+    /// Usa bridges Snowflake integradas (WebRTC disfarçado de chamada de vídeo, zero config).
+    #[serde(default)]
+    pub snowflake: bool,
     #[serde(default)]
     pub lines: Vec<String>,
 }
@@ -181,6 +224,7 @@ impl Config {
             bridges: BridgesSection::default(),
             ui: UiSection::default(),
             firewall: FirewallSection::default(),
+            chaff: ChaffSection::default(),
         }
     }
 
@@ -238,6 +282,15 @@ impl Config {
                     "linha de bridge contém caracteres de controle ou continuação (\\)".into(),
                 ));
             }
+        }
+        if let Some(ref ce) = self.tor.clean_exit {
+            crate::chain::Proxy::parse(ce)
+                .map_err(|e| GhostError::Config(format!("tor.clean_exit inválido: {e}")))?;
+        }
+        if self.chaff.min_ms < 500 || self.chaff.max_ms < self.chaff.min_ms {
+            return Err(GhostError::Config(
+                "chaff.min_ms deve ser >= 500 e chaff.max_ms >= chaff.min_ms".into(),
+            ));
         }
         let theme = self.ui.theme.to_ascii_lowercase();
         if !matches!(theme.as_str(), "dark" | "light" | "matrix" | "contrast" | "retro") {
