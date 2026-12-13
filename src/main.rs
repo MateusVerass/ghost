@@ -143,6 +143,24 @@ fn env_flag_enabled(name: &str) -> bool {
 }
 
 fn run(cmd: &Command, cfg: &mut Config) -> Result<()> {
+    // Em comandos curtos de stdout (`ghost status | head`), restaura SIGPIPE=SIG_DFL
+    // para evitar panic de BrokenPipe; em daemons/relays/TUI/sandbox mantém SIG_IGN.
+    if matches!(
+        cmd,
+        Command::Status
+            | Command::Ip
+            | Command::Leak { .. }
+            | Command::Doctor
+            | Command::Service { .. }
+            | Command::Persona { .. }
+            | Command::Mac { .. }
+            | Command::Chain { .. }
+            | Command::TimeSync { .. }
+    ) {
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
     match cmd {
         Command::TorForeground => service::tor_foreground(cfg),
         Command::Relay { listen, upstream } => sandbox::relay_listen(cfg, listen, upstream),
@@ -157,7 +175,7 @@ fn run(cmd: &Command, cfg: &mut Config) -> Result<()> {
             watchdog::run(cfg, *interval, *keep_tor, *chaff)
         }
         Command::Service { system, allow_lan, chaff, vpn, action } => {
-            cmd_service(*system, *allow_lan, *chaff, vpn.as_deref(), action)
+            cmd_service(cfg, *system, *allow_lan, *chaff, vpn.as_deref(), action)
         }
         Command::Start { system, transparent, killswitch, allow_lan } => {
             cmd_start(cfg, *system, *transparent, *killswitch, *allow_lan || cfg.firewall.allow_lan)
@@ -293,8 +311,14 @@ fn cmd_on(cfg: &Config, transparent: bool, no_killswitch: bool, allow_lan: bool,
     }
     println!("    bridges: {}", if bridges::enabled(cfg) { "LIGADAS" } else { "desligadas (tor direto)" });
 
+    let mut transparent_active = transparent;
     if profile.privileged {
         let uid = firewall::target_uid(true)?;
+        if let Some(ext_vpn) = firewall::detect_conflicting_vpn() {
+            println!(
+                "[i] VPN externa detectada: {ext_vpn} (o Tor já está saindo por dentro dela: VPN → Tor)"
+            );
+        }
         if !no_killswitch {
             firewall::killswitch_on(uid, allow_lan)?;
             watchdog::arm(true)?;
@@ -305,7 +329,27 @@ fn cmd_on(cfg: &Config, transparent: bool, no_killswitch: bool, allow_lan: bool,
         }
         if transparent {
             firewall::transparent_on(uid, cfg.tor.trans_port, cfg.tor.dns_port)?;
-            println!("[+] proxy transparente ATIVO — TODO o sistema (navegador incluso) sai pelo túnel");
+            // Auto-teste fim-a-fim: garante que DNS + TCP transparentes estão passando de verdade.
+            // Se um firewall externo (ex.: nftables do Mullvad) bloquear o REDIRECT, reverte na
+            // hora para NUNCA deixar a máquina sem internet!
+            if firewall::verify_transparent_connectivity() {
+                println!("[+] proxy transparente ATIVO e VALIDADO ✓ — TODO o sistema sai pelo túnel");
+            } else {
+                transparent_active = false;
+                let _ = firewall::transparent_off();
+                let _ = firewall::killswitch_off();
+                let _ = watchdog::arm(false);
+                println!("[!] AUTO-PROTEÇÃO: o redirecionamento transparente foi bloqueado por outro firewall ativo");
+                if let Some(ext_vpn) = firewall::detect_conflicting_vpn() {
+                    println!("    Causa provável: firewall nftables do {ext_vpn} bloqueia REDIRECT para 127.0.0.1.");
+                    println!("    → Regras iptables revertidas automaticamente para NÃO cortar sua internet!");
+                    println!("    → Seu Tor dedicado continua ATIVO por cima do {ext_vpn} (VPN → Tor):");
+                    println!("        ghost firefox --clean-exit   ·   ghost run -- <app>");
+                    println!("    → Se quiser o ghost sozinho no sistema todo: desconecte o {ext_vpn} e rode `sudo ghost on --allow-lan`.");
+                } else {
+                    println!("    → Regras revertidas automaticamente para preservar sua internet. O Tor dedicado segue ativo para `ghost firefox` / `ghost run`.");
+                }
+            }
         } else {
             println!("[!] SEM transparente: só o tor passa; seus apps comuns ficam SEM internet.");
             println!("    Use `ghost run -- <app>` pra apps isolados, ou `sudo ghost on` (com transparente).");
@@ -315,16 +359,20 @@ fn cmd_on(cfg: &Config, transparent: bool, no_killswitch: bool, allow_lan: bool,
             println!("[!] relay pro usuário: {e}");
         }
         // Sobe automaticamente o watchdog em background (auto-cura + time-sync + DAITA chaff)
-        // quando não estamos dentro de um serviço systemd (que já tem ghost-watchdog.service).
-        if (!no_killswitch || chaff)
+        let keep_tor_only = !transparent_active;
+        if (!no_killswitch || chaff || keep_tor_only)
             && !watchdog::is_running()
             && std::env::var_os("INVOCATION_ID").is_none()
         {
-            let _ = watchdog::detach(cfg, 5, false, chaff);
+            let _ = watchdog::detach(cfg, 5, keep_tor_only, chaff);
         }
     }
     if !profile.privileged {
-        println!("[i] kill switch / máquina toda exigem root → sudo ghost on");
+        // Modo usuário: também mantém watchdog leve (--keep-tor) sempre ativo em background!
+        if !watchdog::is_running() && std::env::var_os("INVOCATION_ID").is_none() {
+            let _ = watchdog::detach(cfg, 10, true, chaff);
+        }
+        println!("[i] kill switch / máquina toda exigem root → sudo ghost on --allow-lan");
         println!();
         println!("  ┌─ MODO USUÁRIO ───────────────────────────────────────────────────────┐");
         println!("  │ O túnel está pronto, mas o NAVEGADOR e os apps comuns do sistema    │");
@@ -343,7 +391,7 @@ fn cmd_on(cfg: &Config, transparent: bool, no_killswitch: bool, allow_lan: bool,
         }
         Err(e) => println!("[!] exit IP indisponível: {e}"),
     }
-    if profile.privileged && transparent {
+    if profile.privileged && transparent_active {
         if !exit.is_empty() {
             println!("[i] confira no navegador: meuip.com.br deve mostrar {exit} · pra desfazer: sudo ghost off");
         } else {
@@ -691,6 +739,7 @@ fn cmd_bridges(cfg: &mut Config, action: &cli::BridgeAction) -> Result<()> {
 }
 
 fn cmd_service(
+    cfg: &Config,
     system: bool,
     allow_lan: bool,
     chaff: bool,
@@ -699,7 +748,7 @@ fn cmd_service(
 ) -> Result<()> {
     use cli::ServiceAction as S;
     match action {
-        S::Install => service::install(system, allow_lan, chaff, vpn_conf),
+        S::Install => service::install(cfg, system, allow_lan, chaff, vpn_conf),
         S::Remove => service::remove(system),
         S::Status => {
             print!("{}", service::status(system)?);

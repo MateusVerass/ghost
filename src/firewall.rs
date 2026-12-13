@@ -222,12 +222,21 @@ fn remove_jump(bin: &str, table: Option<&str>, chain: &str) {
     remove_jump_on(bin, table, "OUTPUT", chain);
 }
 
-/// Bloqueia tráfego roteado (`FORWARD`: Docker/VMs/tethering) para impedir vazamentos fora do túnel.
-fn forward_block_on() -> Result<()> {
+/// Bloqueia tráfego roteado (`FORWARD`: Docker/VMs/tethering) para a internet externa.
+/// Quando `allow_lan = true`, permite comunicação interna entre containers Docker locais
+/// (`docker0`/`br-*`) sem permitir que saiam para interfaces físicas/WAN.
+fn forward_block_on(allow_lan: bool) -> Result<()> {
+    let docker_internal = if allow_lan {
+        "-A GHOST_FWD -i docker0 -o docker0 -j ACCEPT\n\
+         -A GHOST_FWD -i br-+ -o br-+ -j ACCEPT\n"
+    } else {
+        ""
+    };
     let f4 = format!(
         "*filter\n\
          :{CHAIN_FWD4} - [0:0]\n\
          -F {CHAIN_FWD4}\n\
+         {docker_internal}\
          -A {CHAIN_FWD4} -j DROP\n\
          COMMIT\n"
     );
@@ -272,6 +281,7 @@ pub fn killswitch_on(uid: u32, allow_lan: bool) -> Result<()> {
          -A {CHAIN_KS4} -m addrtype --dst-type LOCAL -j ACCEPT\n\
          -A {CHAIN_KS4} -m owner --uid-owner {uid} -j ACCEPT\n\
          {bypass4}\
+         -A {CHAIN_KS4} -p tcp --dport 53 -j REJECT --reject-with tcp-reset\n\
          -A {CHAIN_KS4} -d 10.0.0.0/8 -j {lan_target}\n\
          -A {CHAIN_KS4} -d 172.16.0.0/12 -j {lan_target}\n\
          -A {CHAIN_KS4} -d 192.168.0.0/16 -j {lan_target}\n\
@@ -294,7 +304,7 @@ pub fn killswitch_on(uid: u32, allow_lan: bool) -> Result<()> {
         ensure_jump_first(ipt_bin(), None, CHAIN_KS4)?;
         apply_restore(ipt6_restore_bin(), &v6)?;
         ensure_jump_first(ipt6_bin(), None, CHAIN_KS6)?;
-        forward_block_on()?;
+        forward_block_on(allow_lan)?;
         Ok(())
     })();
     if let Err(e) = res {
@@ -365,7 +375,7 @@ pub fn vpn_killswitch_on(
         ensure_jump_first(ipt_bin(), None, CHAIN_VPN4)?;
         apply_restore(ipt6_restore_bin(), &v6)?;
         ensure_jump_first(ipt6_bin(), None, CHAIN_VPN6)?;
-        forward_block_on()?;
+        forward_block_on(allow_lan)?;
         Ok(())
     })();
     if let Err(e) = res {
@@ -406,13 +416,26 @@ pub fn transparent_on(uid: u32, trans_port: u16, dns_port: u16) -> Result<()> {
         .map(|g| format!("-A {CHAIN_T6} -m owner --gid-owner {g} -j ACCEPT\n"))
         .unwrap_or_default();
 
+    // Ordem crítica em GHOST_NAT:
+    // 1) Tor (uid) e processos autorizados (`ghost-bypass` gid) saem direto;
+    // 2) Pacotes que já miram `127.0.0.1:{dns_port,trans_port}` não entram em loop;
+    // 3) Faixa virtual `.onion` (`127.192.0.0/10`) vai ao TransPort ANTES de `-o lo`/`127.0.0.0/8`;
+    // 4) TODO DNS UDP/53 vai ao DNSPort ANTES dos RETURNs de LAN/CGNAT/loopback
+    //    (corrige perda total de internet quando /etc/resolv.conf aponta para
+    //    192.168.x.x do roteador, 10.x.x.x, 100.64.0.31 do Mullvad ou 127.0.0.53!);
+    // 5) Tráfego não-DNS local/LAN/Docker/CGNAT/multicast retorna sem ir ao TransPort;
+    // 6) Todo o restante de TCP vai ao TransPort do Tor.
     let v4_nat = format!(
         "*nat\n\
          :{CHAIN_NAT} - [0:0]\n\
          -F {CHAIN_NAT}\n\
-         -A {CHAIN_NAT} -o lo -j RETURN\n\
          -A {CHAIN_NAT} -m owner --uid-owner {uid} -j RETURN\n\
          {bypass_nat}\
+         -A {CHAIN_NAT} -d 127.0.0.1/32 -p udp --dport {dns_port} -j RETURN\n\
+         -A {CHAIN_NAT} -d 127.0.0.1/32 -p tcp --dport {trans_port} -j RETURN\n\
+         -A {CHAIN_NAT} -d 127.192.0.0/10 -p tcp -j REDIRECT --to-ports {trans_port}\n\
+         -A {CHAIN_NAT} -p udp --dport 53 -j REDIRECT --to-ports {dns_port}\n\
+         -A {CHAIN_NAT} -o lo -j RETURN\n\
          -A {CHAIN_NAT} -d 127.0.0.0/8 -j RETURN\n\
          -A {CHAIN_NAT} -d 10.0.0.0/8 -j RETURN\n\
          -A {CHAIN_NAT} -d 172.16.0.0/12 -j RETURN\n\
@@ -420,12 +443,12 @@ pub fn transparent_on(uid: u32, trans_port: u16, dns_port: u16) -> Result<()> {
          -A {CHAIN_NAT} -d 169.254.0.0/16 -j RETURN\n\
          -A {CHAIN_NAT} -d 100.64.0.0/10 -j RETURN\n\
          -A {CHAIN_NAT} -d 224.0.0.0/4 -j RETURN\n\
-         -A {CHAIN_NAT} -p udp --dport 53 -j REDIRECT --to-ports {dns_port}\n\
          -A {CHAIN_NAT} -p tcp -j REDIRECT --to-ports {trans_port}\n\
          COMMIT\n"
     );
 
-    // Bloqueia UDP não-DNS (QUIC/WebRTC/STUN) e ICMP em IPv4 fora do Tor/local/bypass
+    // Bloqueia UDP não-DNS (QUIC/WebRTC/STUN) e ICMP em IPv4 fora do Tor/local/bypass.
+    // Rejeita TCP/53 local/LAN com TCP RST rápido p/ forçar fallback imediato ao UDP/53 → DNSPort.
     let v4_filter = format!(
         "*filter\n\
          :{CHAIN_T4} - [0:0]\n\
@@ -434,6 +457,7 @@ pub fn transparent_on(uid: u32, trans_port: u16, dns_port: u16) -> Result<()> {
          -A {CHAIN_T4} -m addrtype --dst-type LOCAL -j ACCEPT\n\
          -A {CHAIN_T4} -m owner --uid-owner {uid} -j ACCEPT\n\
          {bypass_t4}\
+         -A {CHAIN_T4} -p tcp --dport 53 -j REJECT --reject-with tcp-reset\n\
          -A {CHAIN_T4} -p tcp -j ACCEPT\n\
          -A {CHAIN_T4} -j REJECT --reject-with icmp-admin-prohibited\n\
          COMMIT\n"
@@ -457,6 +481,7 @@ pub fn transparent_on(uid: u32, trans_port: u16, dns_port: u16) -> Result<()> {
         ensure_jump_first(ipt_bin(), None, CHAIN_T4)?;
         apply_restore(ipt6_restore_bin(), &v6_filter)?;
         ensure_jump_first(ipt6_bin(), None, CHAIN_T6)?;
+        pin_local_resolv_conf();
         Ok(())
     })();
 
@@ -469,10 +494,99 @@ pub fn transparent_on(uid: u32, trans_port: u16, dns_port: u16) -> Result<()> {
 
 pub fn transparent_off() -> Result<()> {
     require_root("transparent off")?;
+    restore_resolv_conf();
     remove_jump(ipt_bin(), Some("nat"), CHAIN_NAT);
     remove_jump(ipt_bin(), None, CHAIN_T4);
     remove_jump(ipt6_bin(), None, CHAIN_T6);
     Ok(())
+}
+
+/// Faz backup de `/etc/resolv.conf` em `/run/ghost/resolv.conf.bak` e aponta para
+/// `127.0.0.1` enquanto o proxy transparente estiver ativo — assim todo pacote DNS
+/// já nasce em `oifname = lo` (compatível inclusive com firewalls nftables externos).
+fn pin_local_resolv_conf() {
+    let Ok(dir) = crate::config::priv_state_dir() else { return };
+    let bak = dir.join("resolv.conf.bak");
+    let etc = Path::new("/etc/resolv.conf");
+    let Ok(meta) = std::fs::symlink_metadata(etc) else { return };
+    if meta.file_type().is_symlink() {
+        return; // respeita symlinks do systemd-resolved (GHOST_NAT já captura UDP/53)
+    }
+    if !bak.exists() {
+        if let Ok(orig) = std::fs::read(etc) {
+            let _ = std::fs::write(&bak, orig);
+        }
+    }
+    let _ = std::fs::write(etc, b"# gerenciado temporariamente por ghost (restaurado no ghost off)\nnameserver 127.0.0.1\n");
+}
+
+fn restore_resolv_conf() {
+    for dir in [Path::new("/run/ghost"), Path::new("/var/lib/ghost/run")] {
+        let bak = dir.join("resolv.conf.bak");
+        if bak.exists() {
+            if let Ok(orig) = std::fs::read(&bak) {
+                let _ = std::fs::write("/etc/resolv.conf", orig);
+            }
+            let _ = std::fs::remove_file(&bak);
+        }
+    }
+}
+
+/// Detecta VPN externa com firewall nftables próprio que pode bloquear `iptables REDIRECT`
+/// (ex.: `wg0-mullvad` do Mullvad Daemon, `nordlynx`, `proton0`).
+pub fn detect_conflicting_vpn() -> Option<String> {
+    for (iface, label) in [
+        ("wg0-mullvad", "Mullvad VPN (wg0-mullvad)"),
+        ("mullvad", "Mullvad VPN"),
+        ("nordlynx", "NordVPN (nordlynx)"),
+        ("proton0", "ProtonVPN (proton0)"),
+    ] {
+        if Path::new(&format!("/sys/class/net/{iface}")).exists() {
+            return Some(label.to_string());
+        }
+    }
+    None
+}
+
+/// Auto-teste fim-a-fim após ativar o proxy transparente + kill switch:
+/// testa resolução DNS real pela pilha do kernel (capturada por `GHOST_NAT → DNSPort`)
+/// e conexão TCP transparente (`GHOST_NAT → TransPort`) como UID não-Tor.
+/// Se outro firewall (ex.: nftables do Mullvad) estiver bloqueando `REDIRECT`, retorna `false`
+/// em poucos segundos para que o `ghost` reverta as regras em vez de cortar a internet.
+pub fn verify_transparent_connectivity() -> bool {
+    use std::net::{SocketAddr, TcpStream, UdpSocket};
+    use std::time::Duration;
+
+    // 1) Testa DNS UDP/53 transparente (envia query A `torproject.org` para 127.0.0.1:53)
+    let dns_ok = (|| -> bool {
+        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return false };
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(6)));
+        // Query DNS simples: ID=0x1234, RD=1, QD=1, QNAME=check.torproject.org, A (1), IN (1)
+        let mut q = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        for lbl in ["check", "torproject", "org"] {
+            q.push(lbl.len() as u8);
+            q.extend_from_slice(lbl.as_bytes());
+        }
+        q.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
+        let resolver = crate::net::system_resolvers()
+            .first()
+            .and_then(|r| r.parse::<IpAddr>().ok())
+            .unwrap_or_else(|| IpAddr::from([127, 0, 0, 1]));
+        if sock.send_to(&q, SocketAddr::new(resolver, 53)).is_err() {
+            return false;
+        }
+        let mut buf = [0u8; 512];
+        let Ok((n, _)) = sock.recv_from(&mut buf) else { return false };
+        n >= 12 && buf[0] == 0x12 && buf[1] == 0x34 && (buf[3] & 0x0f) == 0 && buf[7] >= 1
+    })();
+    if !dns_ok {
+        return false;
+    }
+
+    // 2) Testa TCP transparente (conecta em IP público 1.1.1.1:443 — o GHOST_NAT
+    //    intercepta com REDIRECT para 127.0.0.1:TransPort do Tor local, que aceita o SYN na hora!)
+    let target = SocketAddr::from(([1, 1, 1, 1], 443));
+    TcpStream::connect_timeout(&target, Duration::from_secs(5)).is_ok()
 }
 
 /// Lockdown total de emergência (`sudo ghost panic`): bloqueia TODO tráfego

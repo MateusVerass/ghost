@@ -130,6 +130,8 @@ pub fn run(cfg: &Config, interval_secs: u64, keep_tor: bool, chaff: bool) -> Res
     let mut warned_no_root = false;
     let mut synced_clock = false;
     let mut last_stale: Option<Instant> = None;
+    let mut last_deep_probe: Option<Instant> = None;
+    let mut consecutive_probe_failures: u32 = 0;
     let mut spawned_tor: Option<Child> = None;
     let use_chaff = chaff || cfg.chaff.enabled;
     let chaff_stop = Arc::new(AtomicBool::new(false));
@@ -219,6 +221,42 @@ pub fn run(cfg: &Config, interval_secs: u64, keep_tor: bool, chaff: bool) -> Res
                         last_stale = Some(Instant::now());
                     }
                 }
+            }
+            // Auto-cura profunda a cada 90s ("sempre ativo"): testa se o circuito realmente
+            // carrega tráfego fim-a-fim. Se travar (queda de Wi-Fi/DHCP/bridge), renova o
+            // circuito na 1ª falha e reinicia o daemon Tor na 3ª falha seguida.
+            let probe_due = last_deep_probe
+                .map(|t| t.elapsed() >= Duration::from_secs(90))
+                .unwrap_or(false);
+            if probe_due {
+                last_deep_probe = Some(Instant::now());
+                if crate::net::exit_ip_via_unix(&profile.socks_sock()).is_ok() {
+                    consecutive_probe_failures = 0;
+                } else {
+                    consecutive_probe_failures += 1;
+                    log(&format!(
+                        "sonda fim-a-fim do túnel falhou ({consecutive_probe_failures}/3)"
+                    ));
+                    if consecutive_probe_failures == 1 {
+                        if let Ok(mut cc) = daemon::connect_control(cfg, &profile) {
+                            let _ = cc.signal("NEWNYM");
+                            log("enviado SIGNAL NEWNYM para reconstruir circuitos");
+                        }
+                    } else if consecutive_probe_failures >= 3 {
+                        log("túnel sem resposta por 3 sondas — reiniciando Tor automaticamente...");
+                        consecutive_probe_failures = 0;
+                        let _ = daemon::stop(cfg, &profile);
+                        match daemon::start(cfg, &profile) {
+                            Ok(h) => {
+                                spawned_tor = Some(h.child);
+                                log("Tor reiniciado e recuperado automaticamente ✓");
+                            }
+                            Err(e) => log(&format!("falha ao reiniciar Tor: {e}")),
+                        }
+                    }
+                }
+            } else if last_deep_probe.is_none() {
+                last_deep_probe = Some(Instant::now());
             }
         }
 

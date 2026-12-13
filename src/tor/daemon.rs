@@ -365,9 +365,12 @@ pub fn build_torrc(cfg: &Config, p: &Profile) -> Result<String> {
     s.push_str("ConnectionPadding 1\n");
     s.push_str("ReducedConnectionPadding 0\n");
     s.push_str("AvoidDiskWrites 1\n");
-    // não entrar em modo "dormente" após ociosidade (novas conexões não ficariam
-    // paradas até um evento); e DNS nunca resolve pra endereço interno (rebinding)
+    // Sempre ativo: NUNCA entrar em modo "dormente" mesmo após 24h+ sem tráfego
+    // (evita o estado `0 circuits open` após ociosidade), mantém conexões vivas
+    // através de NAT residencial (60s) e bloqueia DNS rebinding interno.
     s.push_str("DormantCanceledByStartup 1\n");
+    s.push_str("DormantTimeoutEnabled 0\n");
+    s.push_str("KeepalivePeriod 60\n");
     s.push_str("ClientDNSRejectInternalAddresses 1\n");
 
     // política geográfica de exits (validação estrita anti-injeção)
@@ -738,6 +741,8 @@ mod tests {
         assert!(rc.contains("CircuitPadding 1"));
         assert!(rc.contains("AvoidDiskWrites 1"));
         assert!(rc.contains("DormantCanceledByStartup 1"));
+        assert!(rc.contains("DormantTimeoutEnabled 0"));
+        assert!(rc.contains("KeepalivePeriod 60"));
         assert!(rc.contains("ClientDNSRejectInternalAddresses 1"));
         assert!(rc.contains("IsolateDestAddr"));
         assert!(!rc.contains("SocksPort 127.0.0.1"), "persona não deve expor TCP");

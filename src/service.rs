@@ -46,13 +46,13 @@ fn tor_unit(bin: &str) -> String {
     let qbin = systemd_quote(bin);
     format!(
         "[Unit]\n\
-         Description=ghost — tor dedicado (profile default)\n\
+         Description=ghost — tor dedicado sempre ativo (profile default)\n\
          After=network-online.target\n\
          Wants=network-online.target\n\n\
          [Service]\n\
          Type=simple\n\
          ExecStart={qbin} _tor-foreground\n\
-         Restart=on-failure\n\
+         Restart=always\n\
          RestartSec=5\n\
          NoNewPrivileges=yes\n\
          PrivateTmp=yes\n\
@@ -63,18 +63,17 @@ fn tor_unit(bin: &str) -> String {
     )
 }
 
-fn watchdog_unit(bin: &str) -> String {
+fn watchdog_unit(bin: &str, chaff: bool) -> String {
     let qbin = systemd_quote(bin);
-    // Não passa --keep-tor: o próprio systemd (Restart=on-failure em ghost-tor.service)
-    // reinicia o tor, evitando race de duas instâncias no boot.
+    let chaff_flag = if chaff { " --chaff" } else { "" };
     format!(
         "[Unit]\n\
-         Description=ghost — watchdog (monitoramento de bootstrap)\n\
+         Description=ghost — watchdog (auto-cura de circuitos e DAITA chaff)\n\
          After=ghost-tor.service\n\n\
          [Service]\n\
          Type=simple\n\
-         ExecStart={qbin} watchdog --interval 10\n\
-         Restart=on-failure\n\
+         ExecStart={qbin} watchdog --interval 10{chaff_flag}\n\
+         Restart=always\n\
          RestartSec=5\n\
          NoNewPrivileges=yes\n\
          PrivateTmp=yes\n\
@@ -184,11 +183,12 @@ fn system_watchdog_unit(bin: &str, chaff: bool, keep_tor: bool) -> String {
     )
 }
 
-pub fn install(system: bool, allow_lan: bool, chaff: bool, vpn_conf: Option<&str>) -> Result<()> {
+pub fn install(cfg: &crate::config::Config, system: bool, allow_lan: bool, chaff: bool, vpn_conf: Option<&str>) -> Result<()> {
     if system {
         if !crate::tor::daemon::is_root() {
             return Err(GhostError::Privilege("service install --system".into()));
         }
+        let _ = crate::watchdog::stop();
         let dir = Path::new(SYS_UNIT_DIR);
         let bin = ghost_bin()?;
         let main_u = system_main_unit(&bin, allow_lan, chaff, vpn_conf)?;
@@ -196,6 +196,7 @@ pub fn install(system: bool, allow_lan: bool, chaff: bool, vpn_conf: Option<&str
         fs::write(dir.join(SYS_UNIT_MAIN), main_u).map_err(GhostError::Io)?;
         fs::write(dir.join(SYS_UNIT_WD), wd_u).map_err(GhostError::Io)?;
         systemctl_sys(&["daemon-reload"])?;
+        systemctl_sys(&["reset-failed"]) .ok();
         systemctl_sys(&["enable", "--now", SYS_UNIT_MAIN])?;
         systemctl_sys(&["enable", "--now", SYS_UNIT_WD])?;
         println!("[+] serviços de SISTEMA instalados e ativos: {SYS_UNIT_MAIN}, {SYS_UNIT_WD}");
@@ -203,11 +204,19 @@ pub fn install(system: bool, allow_lan: bool, chaff: bool, vpn_conf: Option<&str
         println!("[i] logs: sudo journalctl -u {SYS_UNIT_MAIN} -u {SYS_UNIT_WD} -f");
         return Ok(());
     }
+    // Encerra instâncias manuais anteriores para o systemd assumir sem conflito de socket/porta
+    let _ = crate::watchdog::stop();
+    if let Ok(user_prof) = crate::tor::daemon::Profile::default_user(cfg) {
+        if crate::tor::daemon::is_running(&user_prof) {
+            let _ = crate::tor::daemon::stop(cfg, &user_prof);
+        }
+    }
     let dir = unit_dir()?;
     let bin = ghost_bin()?;
     fs::write(dir.join(UNIT_TOR), tor_unit(&bin)).map_err(GhostError::Io)?;
-    fs::write(dir.join(UNIT_WD), watchdog_unit(&bin)).map_err(GhostError::Io)?;
+    fs::write(dir.join(UNIT_WD), watchdog_unit(&bin, chaff)).map_err(GhostError::Io)?;
     systemctl(&["daemon-reload"])?;
+    let _ = systemctl(&["reset-failed"]);
     systemctl(&["enable", "--now", UNIT_TOR])?;
     systemctl(&["enable", "--now", UNIT_WD])?;
     println!("[+] serviços de usuário instalados e ativos: {UNIT_TOR}, {UNIT_WD}");
@@ -286,6 +295,24 @@ pub fn tor_foreground(cfg: &crate::config::Config) -> Result<()> {
         .map_err(GhostError::Io)?;
     f.write_all(torrc.as_bytes()).map_err(GhostError::Io)?;
     drop(f);
+
+    let state = daemon::State {
+        pid: std::process::id(),
+        mode: daemon::Mode::User,
+        profile: profile.name.clone(),
+    };
+    if let Ok(state_json) = serde_json::to_string_pretty(&state) {
+        if let Ok(mut sf) = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(profile.state_path())
+        {
+            let _ = sf.write_all(state_json.as_bytes());
+        }
+    }
 
     println!("[ghost] tor foreground · torrc {}", profile.torrc_path().display());
     let err = std::process::Command::new("/usr/bin/tor")

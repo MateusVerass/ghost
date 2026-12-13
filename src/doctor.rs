@@ -364,6 +364,17 @@ pub fn run(cfg: &Config) -> Result<Vec<Finding>> {
         },
     });
 
+    // 14. Coexistência com VPN externa (Mullvad / Nord / Proton)
+    if let Some(ext) = crate::firewall::detect_conflicting_vpn() {
+        out.push(Finding {
+            verdict: Verdict::Warn,
+            title: "vpn externa".into(),
+            detail: format!(
+                "{ext} ativa — ótimo para `ghost on` / `ghost firefox` (VPN → Tor), mas desconecte-a se quiser usar `sudo ghost on` transparente no sistema todo"
+            ),
+        });
+    }
+
     Ok(out)
 }
 
