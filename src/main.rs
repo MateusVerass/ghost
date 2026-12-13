@@ -15,6 +15,7 @@ mod chain;
 mod cli;
 mod config;
 mod desktop;
+mod dns_filter;
 mod doctor;
 mod error;
 mod exit_setup;
@@ -167,6 +168,7 @@ fn run(cmd: &Command, cfg: &mut Config) -> Result<()> {
         }
     }
     match cmd {
+        Command::EarlyBootBlock => service::early_boot_block(),
         Command::TorForeground => service::tor_foreground(cfg),
         Command::Relay { listen, upstream } => sandbox::relay_listen(cfg, listen, upstream),
         Command::Bridges { action } => cmd_bridges(cfg, action),
@@ -244,6 +246,121 @@ fn run(cmd: &Command, cfg: &mut Config) -> Result<()> {
             cli::DesktopAction::Install => desktop::install_shortcuts(),
             cli::DesktopAction::Remove => desktop::remove_shortcuts(),
             cli::DesktopAction::Bar { json } => desktop::print_bar(cfg, *json),
+        },
+        Command::Dns { action } => match action {
+            cli::DnsAction::Status => {
+                let f = dns_filter::DnsFilter::from_config(&cfg.dns);
+                println!("DNS Content Blocker: {} ({} regras carregadas)", if f.is_active() { "ATIVO" } else { "desligado" }, f.rule_count());
+                println!(
+                    "  ads={}  trackers={}  malware={}  adult={}  gambling={}  social={}",
+                    cfg.dns.block_ads,
+                    cfg.dns.block_trackers,
+                    cfg.dns.block_malware,
+                    cfg.dns.block_adult,
+                    cfg.dns.block_gambling,
+                    cfg.dns.block_social
+                );
+                Ok(())
+            }
+            cli::DnsAction::Set {
+                block_ads,
+                block_trackers,
+                block_malware,
+                block_adult,
+                block_gambling,
+                block_social,
+                clear,
+            } => {
+                if *clear {
+                    cfg.dns.block_ads = false;
+                    cfg.dns.block_trackers = false;
+                    cfg.dns.block_malware = false;
+                    cfg.dns.block_adult = false;
+                    cfg.dns.block_gambling = false;
+                    cfg.dns.block_social = false;
+                } else {
+                    if *block_ads { cfg.dns.block_ads = true; }
+                    if *block_trackers { cfg.dns.block_trackers = true; }
+                    if *block_malware { cfg.dns.block_malware = true; }
+                    if *block_adult { cfg.dns.block_adult = true; }
+                    if *block_gambling { cfg.dns.block_gambling = true; }
+                    if *block_social { cfg.dns.block_social = true; }
+                }
+                cfg.save()?;
+                let f = dns_filter::DnsFilter::from_config(&cfg.dns);
+                println!("[+] DNS Content Blocker salvo ({} regras ativas)", f.rule_count());
+                Ok(())
+            }
+            cli::DnsAction::Update => dns_filter::update_lists(cfg),
+        },
+        Command::SplitTunnel { action } => match action {
+            cli::SplitTunnelAction::Add { pid } => bypass::cgroup_add_pid(*pid),
+            cli::SplitTunnelAction::Remove { pid } => bypass::cgroup_remove_pid(*pid),
+            cli::SplitTunnelAction::List => {
+                let pids = bypass::cgroup_list_pids();
+                if pids.is_empty() {
+                    println!("split-tunnel (cgroup v2): nenhum PID excluído");
+                } else {
+                    println!("split-tunnel (cgroup v2 '{}' — {} PIDs):", bypass::CGROUP_BYPASS_NAME, pids.len());
+                    for p in pids {
+                        println!("  {p}");
+                    }
+                }
+                Ok(())
+            }
+            cli::SplitTunnelAction::Clear => bypass::cgroup_clear(),
+        },
+        Command::Lockdown { action } => match action {
+            SwitchAction::On => {
+                cfg.firewall.lockdown_mode = true;
+                cfg.save()?;
+                if daemon::is_root() {
+                    firewall::panic_lockdown_on()?;
+                    println!("[+] lockdown-mode ATIVO (rede bloqueada até `sudo ghost on` ou `sudo ghost lockdown off`)");
+                } else {
+                    println!("[+] firewall.lockdown_mode = true salvo em config.toml (para travar a rede agora: sudo ghost lockdown on)");
+                }
+                Ok(())
+            }
+            SwitchAction::Off => {
+                cfg.firewall.lockdown_mode = false;
+                cfg.save()?;
+                if daemon::is_root() {
+                    firewall::panic_lockdown_off()?;
+                    println!("[+] lockdown-mode DESATIVADO (rede liberada)");
+                } else {
+                    println!("[+] firewall.lockdown_mode = false salvo em config.toml (para destravar a rede: sudo ghost lockdown off)");
+                }
+                Ok(())
+            }
+            SwitchAction::Status => {
+                let fw = firewall::state();
+                println!(
+                    "lockdown_mode (config): {} · firewall lockdown: {}",
+                    if cfg.firewall.lockdown_mode { "ON" } else { "OFF" },
+                    if !fw.known { "desconhecido (use sudo)" } else if fw.panic { "ATIVO" } else { "inativo" }
+                );
+                Ok(())
+            }
+        },
+        Command::Settings { action } => match action {
+            cli::SettingsAction::Export { path } => {
+                let toml_str = toml::to_string_pretty(cfg)
+                    .map_err(|e| error::GhostError::Config(e.to_string()))?;
+                std::fs::write(path, toml_str).map_err(error::GhostError::Io)?;
+                println!("[+] configurações exportadas para {path}");
+                Ok(())
+            }
+            cli::SettingsAction::Import { path } => {
+                let raw = std::fs::read_to_string(path).map_err(error::GhostError::Io)?;
+                let parsed: Config = toml::from_str(&raw)
+                    .map_err(|e| error::GhostError::Config(format!("arquivo inválido: {e}")))?;
+                parsed.validate()?;
+                *cfg = parsed;
+                let dst = cfg.save()?;
+                println!("[+] configurações importadas e validadas em {}", dst.display());
+                Ok(())
+            }
         },
         Command::Firefox { persona, clean_exit, exit_proxy, chaff, ublock, args } => {
             let ep = exit_proxy.as_deref().map(chain::Proxy::parse).transpose()?;
@@ -865,6 +982,7 @@ fn cmd_vpn(cfg: &Config, action: &cli::VpnAction) -> Result<()> {
             Ok(())
         }
         V::Down => vpn::down(),
+        V::RotateKey { conf } => vpn::rotate_key(std::path::Path::new(conf)),
         V::Status => {
             print!("{}", vpn::status());
             Ok(())

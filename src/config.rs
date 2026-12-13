@@ -151,6 +151,9 @@ pub struct FirewallSection {
     /// Backend do firewall: "auto" (usa nftables se disponível, senão iptables), "nftables" ou "iptables".
     #[serde(default = "default_fw_backend")]
     pub backend: String,
+    /// Lockdown persistente (estilo Mullvad): mantém rede bloqueada mesmo se o túnel cair ou reiniciar.
+    #[serde(default)]
+    pub lockdown_mode: bool,
 }
 
 fn default_fw_backend() -> String {
@@ -162,8 +165,31 @@ impl Default for FirewallSection {
         Self {
             allow_lan: false,
             backend: default_fw_backend(),
+            lockdown_mode: false,
         }
     }
+}
+
+/// DNS Content Blocker integrado (estilo Mullvad DNS Blocker).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct DnsSection {
+    #[serde(default)]
+    pub block_ads: bool,
+    #[serde(default)]
+    pub block_trackers: bool,
+    #[serde(default)]
+    pub block_malware: bool,
+    #[serde(default)]
+    pub block_adult: bool,
+    #[serde(default)]
+    pub block_gambling: bool,
+    #[serde(default)]
+    pub block_social: bool,
+    #[serde(default)]
+    pub custom_block: Vec<String>,
+    #[serde(default)]
+    pub allow: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -179,6 +205,8 @@ pub struct Config {
     pub firewall: FirewallSection,
     #[serde(default)]
     pub chaff: ChaffSection,
+    #[serde(default)]
+    pub dns: DnsSection,
 }
 
 /// Aparência do painel.
@@ -248,6 +276,7 @@ impl Config {
             ui: UiSection::default(),
             firewall: FirewallSection::default(),
             chaff: ChaffSection::default(),
+            dns: DnsSection::default(),
         }
     }
 

@@ -15,6 +15,7 @@ use crate::error::{GhostError, Result};
 
 const UNIT_TOR: &str = "ghost-tor.service";
 const UNIT_WD: &str = "ghost-watchdog.service";
+const SYS_UNIT_EARLY: &str = "ghost-early-boot.service";
 const SYS_UNIT_MAIN: &str = "ghost.service";
 const SYS_UNIT_WD: &str = "ghost-watchdog.service";
 const SYS_UNIT_DIR: &str = "/etc/systemd/system";
@@ -164,6 +165,32 @@ fn system_main_unit(bin: &str, allow_lan: bool, chaff: bool, vpn_conf: Option<&s
     ))
 }
 
+/// Unidade de bloqueio no início do boot (inspirada em `mullvad-early-boot-blocking.service`):
+/// arma o bloqueio ANTES de `network-pre.target` para evitar qualquer pacote vazar
+/// enquanto as interfaces sobem, até que `ghost.service` assuma o túnel.
+fn system_early_boot_unit(bin: &str) -> String {
+    let qbin = systemd_quote(bin);
+    format!(
+        "[Unit]\n\
+         Description=ghost — bloqueio de rede pré-boot (zero vazamento antes do túnel)\n\
+         DefaultDependencies=no\n\
+         Before=network-pre.target {SYS_UNIT_MAIN}\n\
+         After=local-fs.target\n\n\
+         [Service]\n\
+         Type=oneshot\n\
+         ExecStart={qbin} _early-boot-block\n\n\
+         [Install]\n\
+         WantedBy={SYS_UNIT_MAIN}\n"
+    )
+}
+
+/// Invocado pelo `ghost-early-boot.service` antes da rede subir.
+pub fn early_boot_block() -> Result<()> {
+    crate::firewall::panic_lockdown_on()?;
+    println!("[+] bloqueio pré-boot armado (aguardando ghost.service assumir o túnel)");
+    Ok(())
+}
+
 fn system_watchdog_unit(bin: &str, chaff: bool, keep_tor: bool) -> String {
     let qbin = systemd_quote(bin);
     let chaff_flag = if chaff { " --chaff" } else { "" };
@@ -191,15 +218,18 @@ pub fn install(cfg: &crate::config::Config, system: bool, allow_lan: bool, chaff
         let _ = crate::watchdog::stop();
         let dir = Path::new(SYS_UNIT_DIR);
         let bin = ghost_bin()?;
+        let early_u = system_early_boot_unit(&bin);
         let main_u = system_main_unit(&bin, allow_lan, chaff, vpn_conf)?;
         let wd_u = system_watchdog_unit(&bin, chaff, vpn_conf.is_some());
+        fs::write(dir.join(SYS_UNIT_EARLY), early_u).map_err(GhostError::Io)?;
         fs::write(dir.join(SYS_UNIT_MAIN), main_u).map_err(GhostError::Io)?;
         fs::write(dir.join(SYS_UNIT_WD), wd_u).map_err(GhostError::Io)?;
         systemctl_sys(&["daemon-reload"])?;
-        systemctl_sys(&["reset-failed"]) .ok();
+        systemctl_sys(&["reset-failed"]).ok();
+        systemctl_sys(&["enable", SYS_UNIT_EARLY])?;
         systemctl_sys(&["enable", "--now", SYS_UNIT_MAIN])?;
         systemctl_sys(&["enable", "--now", SYS_UNIT_WD])?;
-        println!("[+] serviços de SISTEMA instalados e ativos: {SYS_UNIT_MAIN}, {SYS_UNIT_WD}");
+        println!("[+] serviços de SISTEMA instalados e ativos: {SYS_UNIT_EARLY}, {SYS_UNIT_MAIN}, {SYS_UNIT_WD}");
         println!("[i] o túnel + kill switch + watchdog subirão automaticamente em todo boot");
         println!("[i] logs: sudo journalctl -u {SYS_UNIT_MAIN} -u {SYS_UNIT_WD} -f");
         return Ok(());
@@ -233,6 +263,8 @@ pub fn remove(system: bool) -> Result<()> {
         let dir = Path::new(SYS_UNIT_DIR);
         let _ = systemctl_sys(&["disable", "--now", SYS_UNIT_WD]);
         let _ = systemctl_sys(&["disable", "--now", SYS_UNIT_MAIN]);
+        let _ = systemctl_sys(&["disable", SYS_UNIT_EARLY]);
+        let _ = fs::remove_file(dir.join(SYS_UNIT_EARLY));
         let _ = fs::remove_file(dir.join(SYS_UNIT_MAIN));
         let _ = fs::remove_file(dir.join(SYS_UNIT_WD));
         systemctl_sys(&["daemon-reload"])?;
@@ -252,7 +284,7 @@ pub fn remove(system: bool) -> Result<()> {
 pub fn status(system: bool) -> Result<String> {
     let mut out = String::new();
     if system {
-        for u in [SYS_UNIT_MAIN, SYS_UNIT_WD] {
+        for u in [SYS_UNIT_EARLY, SYS_UNIT_MAIN, SYS_UNIT_WD] {
             let s = systemctl_sys(&["is-active", u]).unwrap_or_else(|_| "inativo".into());
             let en = systemctl_sys(&["is-enabled", u]).unwrap_or_else(|_| "desabilitado".into());
             out.push_str(&format!("{u:<24} {:<10} {}\n", s.trim(), en.trim()));

@@ -105,6 +105,9 @@ pub fn build_tor_script(
     if let Some(gid) = bypass_gid {
         s.push_str(&format!("        meta skgid {gid} accept\n"));
     }
+    if crate::bypass::cgroup_v2_available() && Path::new("/sys/fs/cgroup/ghost-bypass").exists() {
+        s.push_str("        socket cgroupv2 level 1 \"ghost-bypass\" accept\n");
+    }
     if allow_lan {
         s.push_str("        ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } accept\n");
         s.push_str("        ip6 daddr { fe80::/10, fc00::/7 } accept\n");
@@ -134,6 +137,9 @@ pub fn build_tor_script(
         s.push_str(&format!("        meta skuid {tor_uid} return\n"));
         if let Some(gid) = bypass_gid {
             s.push_str(&format!("        meta skgid {gid} return\n"));
+        }
+        if crate::bypass::cgroup_v2_available() && Path::new("/sys/fs/cgroup/ghost-bypass").exists() {
+            s.push_str("        socket cgroupv2 level 1 \"ghost-bypass\" return\n");
         }
         // DNS e .onion ANTES de qualquer return de lo/LAN/CGNAT!
         s.push_str(&format!("        udp dport 53 redirect to :{dns_port}\n"));

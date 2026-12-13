@@ -251,6 +251,11 @@ pub fn run(cfg: &Config, opts: RunOpts) -> Result<i32> {
         return Err(GhostError::Io(std::io::Error::last_os_error()));
     }
 
+    let dns_filter = crate::dns_filter::DnsFilter::from_config(&cfg.dns);
+    if dns_filter.is_active() {
+        eprintln!("[+] DNS content blocker ativo ({} regras)", dns_filter.rule_count());
+    }
+
     // fork → filho vira o sandbox
     let pid = unsafe { libc::fork() };
     if pid < 0 {
@@ -263,7 +268,7 @@ pub fn run(cfg: &Config, opts: RunOpts) -> Result<i32> {
     }
     if pid == 0 {
         unsafe { libc::close(plife[1]) };
-        let code = match sandbox_child(&opts, &socks_sock, &tmp, &hostname, &iso_token, &exit_pool, plife[0]) {
+        let code = match sandbox_child(&opts, &socks_sock, &tmp, &hostname, &iso_token, &exit_pool, dns_filter, plife[0]) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("[sandbox] {e}");
@@ -378,6 +383,7 @@ fn sandbox_child(
     hostname: &str,
     iso_token: &str,
     exit_pool: &[crate::chain::Proxy],
+    dns_filter: crate::dns_filter::DnsFilter,
     parent_life: i32,
 ) -> Result<i32> {
     let as_root = unsafe { libc::geteuid() == 0 };
@@ -447,7 +453,7 @@ fn sandbox_child(
                 libc::_exit(0);
             });
         }
-        relay(socks_sock, opts.tls_only, iso_token, exit_pool.to_vec());
+        relay(socks_sock, opts.tls_only, iso_token, exit_pool.to_vec(), dns_filter);
         unsafe { libc::_exit(0) };
     }
     unsafe { libc::close(life[0]) }; // setup fica só com a ponta de escrita
@@ -1340,6 +1346,7 @@ fn handle_socks5_conn(
     tls_only: bool,
     iso_token: &str,
     exit_pool: Option<&Arc<Mutex<crate::proxy::ExitPool>>>,
+    dns_filter: &crate::dns_filter::DnsFilter,
 ) -> std::io::Result<()> {
     let _ = client.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = client.set_write_timeout(Some(Duration::from_secs(15)));
@@ -1371,6 +1378,13 @@ fn handle_socks5_conn(
     };
 
     let (cmd, host, port, req) = read_socks5_request(&mut client)?;
+    if dns_filter.is_blocked(&host) {
+        client.write_all(&socks5_rule_error())?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("DNS-BLOCK {host}:{port} — bloqueado pelo filtro de conteúdo"),
+        ));
+    }
     if tls_only && !tls_policy_allows(cmd, &host, port) {
         client.write_all(&socks5_rule_error())?;
         return Err(std::io::Error::new(
@@ -1485,11 +1499,14 @@ fn relay(
     tls_only: bool,
     iso_token: &str,
     exit_proxies: Vec<crate::chain::Proxy>,
+    dns_filter: crate::dns_filter::DnsFilter,
 ) {
     let socks = Arc::new(socks_sock.to_path_buf());
     let socks_tcp = socks.clone();
     let iso = Arc::new(iso_token.to_string());
     let iso_tcp = iso.clone();
+    let dns_filter = Arc::new(dns_filter);
+    let dns_filter_tcp = dns_filter.clone();
     let exit_pool: Option<Arc<Mutex<crate::proxy::ExitPool>>> = if exit_proxies.is_empty() {
         None
     } else {
@@ -1525,6 +1542,7 @@ fn relay(
             let socks = socks_tcp.clone();
             let iso = iso_tcp.clone();
             let ep = exit_pool.clone();
+            let df = dns_filter_tcp.clone();
             thread::spawn(move || {
                 struct Guard(Arc<AtomicUsize>);
                 impl Drop for Guard {
@@ -1539,6 +1557,7 @@ fn relay(
                     tls_only,
                     iso.as_str(),
                     ep.as_ref(),
+                    df.as_ref(),
                 ) {
                     if e.kind() != std::io::ErrorKind::UnexpectedEof {
                         eprintln!("[relay] {e}");
@@ -1571,10 +1590,11 @@ fn relay(
         };
         let socks = socks.clone();
         let iso = iso.clone();
+        let df = dns_filter.clone();
         active_dns.fetch_add(1, Ordering::Relaxed);
         let active = active_dns.clone();
         thread::spawn(move || {
-            let reply = dns_answer(socks.as_path(), &query, iso.as_str())
+            let reply = dns_answer(socks.as_path(), &query, iso.as_str(), df.as_ref())
                 .unwrap_or_else(|| dns_error_response(&query, 2)); // SERVFAIL
             let _ = udp.send_to(&reply, peer);
             active.fetch_sub(1, Ordering::Relaxed);
@@ -1584,10 +1604,19 @@ fn relay(
 }
 
 /// Responde uma query DNS usando o tor (com circuito isolado pelo `iso_token`):
+///  - domínios bloqueados pelo DNS Content Blocker → `NXDOMAIN` instantâneo (<1ms).
 ///  - A/AAAA → extensão SOCKS5 RESOLVE (CMD 0xF0): o EXIT NODE resolve; `.onion` vira IP virtual.
 ///  - outros tipos → DNS-over-TCP a um resolver público explícito (9.9.9.9) ATRAVÉS do tor.
-fn dns_answer(socks_sock: &Path, query: &[u8], iso_token: &str) -> Option<Vec<u8>> {
+fn dns_answer(
+    socks_sock: &Path,
+    query: &[u8],
+    iso_token: &str,
+    dns_filter: &crate::dns_filter::DnsFilter,
+) -> Option<Vec<u8>> {
     let (qname, qtype, _qend) = parse_question(query)?;
+    if dns_filter.is_blocked(&qname) {
+        return crate::dns_filter::build_nxdomain_reply(query);
+    }
     let mut s = UnixStream::connect(socks_sock).ok()?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(8)));

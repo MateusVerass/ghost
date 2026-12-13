@@ -248,6 +248,68 @@ pub fn down() -> Result<()> {
     Ok(())
 }
 
+/// Rotaciona a `PrivateKey` de um arquivo `.conf` WireGuard/AmneziaWG usando `wg genkey`
+/// e imprime a nova chave pública (`wg pubkey`) para cadastro no servidor/provedor.
+pub fn rotate_key(conf_path: &Path) -> Result<()> {
+    let wg_bin = ["/usr/bin/wg", "/usr/sbin/wg", "/sbin/wg"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .ok_or_else(|| GhostError::Other("binário `wg` não encontrado (instale wireguard-tools)".into()))?;
+
+    let raw = fs::read_to_string(conf_path).map_err(|e| GhostError::IoContext {
+        ctx: format!("ler {}", conf_path.display()),
+        source: e,
+    })?;
+    if !raw.lines().any(|l| l.trim_start().starts_with("PrivateKey")) {
+        return Err(GhostError::Config("arquivo .conf não contém linha PrivateKey".into()));
+    }
+
+    let gen = Command::new(wg_bin).arg("genkey").output().map_err(GhostError::Io)?;
+    if !gen.status.success() {
+        return Err(GhostError::Other("`wg genkey` falhou".into()));
+    }
+    let new_priv = String::from_utf8_lossy(&gen.stdout).trim().to_string();
+
+    let mut pub_child = Command::new(wg_bin)
+        .arg("pubkey")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(GhostError::Io)?;
+    if let Some(mut stdin) = pub_child.stdin.take() {
+        stdin.write_all(format!("{new_priv}\n").as_bytes()).map_err(GhostError::Io)?;
+    }
+    let pub_out = pub_child.wait_with_output().map_err(GhostError::Io)?;
+    if !pub_out.status.success() {
+        return Err(GhostError::Other("`wg pubkey` falhou".into()));
+    }
+    let new_pub = String::from_utf8_lossy(&pub_out.stdout).trim().to_string();
+
+    let mut updated = String::with_capacity(raw.len() + 64);
+    let mut replaced = false;
+    for line in raw.lines() {
+        if !replaced && line.trim_start().starts_with("PrivateKey") {
+            updated.push_str(&format!("PrivateKey = {new_priv}\n"));
+            replaced = true;
+        } else {
+            updated.push_str(line);
+            updated.push('\n');
+        }
+    }
+
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(conf_path)
+        .map_err(GhostError::Io)?;
+    f.write_all(updated.as_bytes()).map_err(GhostError::Io)?;
+
+    println!("[+] PrivateKey rotacionada em {} (permissão 0600)", conf_path.display());
+    println!("    Nova PublicKey (cadastre no seu servidor/provedor VPN): {new_pub}");
+    Ok(())
+}
+
 /// Status legível da VPN WireGuard.
 pub fn status() -> String {
     match load_state() {

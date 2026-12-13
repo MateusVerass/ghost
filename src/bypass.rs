@@ -134,3 +134,78 @@ pub fn exec_bypass(cmd: &[String]) -> Result<()> {
         source: std::io::Error::last_os_error(),
     })
 }
+
+// ---------- Split-tunneling dinâmico por PID via cgroup v2 (estilo Mullvad) ----------
+
+pub const CGROUP_BYPASS_NAME: &str = "ghost-bypass";
+const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+fn cgroup_dir() -> std::path::PathBuf {
+    Path::new(CGROUP_ROOT).join(CGROUP_BYPASS_NAME)
+}
+
+/// Verifica se o host está rodando cgroup v2 unificado (`/sys/fs/cgroup/cgroup.controllers`).
+pub fn cgroup_v2_available() -> bool {
+    Path::new(CGROUP_ROOT).join("cgroup.controllers").exists()
+}
+
+fn ensure_cgroup() -> Result<std::path::PathBuf> {
+    if !daemon::is_root() {
+        return Err(GhostError::Privilege("split-tunnel".into()));
+    }
+    if !cgroup_v2_available() {
+        return Err(GhostError::Other(
+            "cgroup v2 não detectado em /sys/fs/cgroup — use `sudo ghost bypass -- <cmd>`".into(),
+        ));
+    }
+    let dir = cgroup_dir();
+    if !dir.exists() {
+        std::fs::create_dir(&dir).map_err(GhostError::Io)?;
+    }
+    Ok(dir)
+}
+
+/// Move um processo JÁ EM EXECUÇÃO (`pid`) para o cgroup `ghost-bypass` (fora do túnel).
+pub fn cgroup_add_pid(pid: u32) -> Result<()> {
+    if pid == 0 || unsafe { libc::kill(pid as i32, 0) } != 0 {
+        return Err(GhostError::Config(format!("PID {pid} inválido ou inexistente")));
+    }
+    let dir = ensure_cgroup()?;
+    std::fs::write(dir.join("cgroup.procs"), format!("{pid}\n")).map_err(GhostError::Io)?;
+    println!("[+] PID {pid} adicionado ao split-tunnel (cgroup v2 '{CGROUP_BYPASS_NAME}')");
+    Ok(())
+}
+
+/// Remove um processo do cgroup `ghost-bypass`, devolvendo-o ao cgroup raiz (volta ao túnel).
+pub fn cgroup_remove_pid(pid: u32) -> Result<()> {
+    if !daemon::is_root() {
+        return Err(GhostError::Privilege("split-tunnel".into()));
+    }
+    std::fs::write(Path::new(CGROUP_ROOT).join("cgroup.procs"), format!("{pid}\n"))
+        .map_err(GhostError::Io)?;
+    println!("[+] PID {pid} removido do split-tunnel (voltou para o túnel)");
+    Ok(())
+}
+
+/// Lista todos os PIDs atualmente excluídos via cgroup v2 `ghost-bypass`.
+pub fn cgroup_list_pids() -> Vec<u32> {
+    let procs = cgroup_dir().join("cgroup.procs");
+    std::fs::read_to_string(procs)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .collect()
+}
+
+/// Remove todos os processos do split-tunnel cgroup v2.
+pub fn cgroup_clear() -> Result<()> {
+    if !daemon::is_root() {
+        return Err(GhostError::Privilege("split-tunnel".into()));
+    }
+    let pids = cgroup_list_pids();
+    for pid in &pids {
+        let _ = std::fs::write(Path::new(CGROUP_ROOT).join("cgroup.procs"), format!("{pid}\n"));
+    }
+    println!("[+] split-tunnel limpo ({} processo(s) restaurado(s) para o túnel)", pids.len());
+    Ok(())
+}

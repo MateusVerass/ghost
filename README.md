@@ -151,6 +151,11 @@ Teclas: `N` nova identidade · `L` leak test DNS · `I` reconsultar IPs · `P` t
 | `ghost exit-setup <VPS_IP> [--port 1080] [--save]` | Gera script endurecido para montar sua própria saída limpa SOCKS5 |
 | `sudo ghost tun up\|down\|status` | Interface virtual L3 `ghost0` via `tun2socks` |
 | `ghost desktop install\|remove\|bar [--json]` | Atalhos `.desktop` (Browser/Panel/Panic) e indicador Waybar/Polybar |
+| `ghost dns set --block-ads --block-trackers --block-malware` · `update` · `status` | DNS Content Blocker no relay (bloqueia ads/trackers/malware em <1ms) |
+| `sudo ghost split-tunnel add\|remove\|clear <PID>` · `list` | Split-tunneling dinâmico por PID via cgroup v2 (apps já abertos) |
+| `sudo ghost lockdown on\|off` · `status` | Lockdown persistente (mantém rede travada sem apagar sessão/caches) |
+| `ghost settings export\|import <arquivo.toml>` | Exporta/importa toda a configuração de privacidade |
+| `ghost vpn rotate-key <wg.conf>` | Rotaciona a chave privada WireGuard/AmneziaWG (0600) e imprime a pública |
 | `ghost run [--clean-exit] [--chaff] [--persona X] [--no-gui] -- <cmd>` | Executa app no sandbox fail-closed com circuito próprio |
 | `sudo ghost bypass -- <cmd>` | Roda um app específico fora do Tor sem desligar o kill switch |
 | `ghost bridges enable --snowflake` · `--bridge LINE` · `disable` · `status` | Bridges WebRTC zero-config ou `obfs4`/`webtunnel` |

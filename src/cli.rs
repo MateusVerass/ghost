@@ -231,6 +231,26 @@ pub enum Command {
         #[command(subcommand)]
         action: DesktopAction,
     },
+    /// DNS Content Blocker integrado (ads, trackers, malware, adult, gambling, social — estilo Mullvad)
+    Dns {
+        #[command(subcommand)]
+        action: DnsAction,
+    },
+    /// Split-tunneling dinâmico por PID via cgroup v2 (exclui apps JÁ abertos do túnel; estilo Mullvad)
+    SplitTunnel {
+        #[command(subcommand)]
+        action: SplitTunnelAction,
+    },
+    /// Lockdown persistente (mantém rede travada mesmo se o túnel cair ou reiniciar; sem apagar caches como `panic`)
+    Lockdown {
+        #[command(subcommand)]
+        action: SwitchAction,
+    },
+    /// Exporta ou importa todas as configurações de privacidade (`config.toml`)
+    Settings {
+        #[command(subcommand)]
+        action: SettingsAction,
+    },
     /// Sandbox FAIL-CLOSED por namespaces: app sem rota pra internet, só tor (circuito exclusivo por app)
     Run {
         /// Identidade isolada (persona); default = instância principal
@@ -323,6 +343,9 @@ pub enum Command {
         #[command(subcommand)]
         action: ServiceAction,
     },
+    /// (interno) bloqueio de rede pré-boot invocado por ghost-early-boot.service
+    #[command(name = "_early-boot-block", hide = true)]
+    EarlyBootBlock,
     /// (interno) roda o tor em foreground para o systemd
     #[command(name = "_tor-foreground", hide = true)]
     TorForeground,
@@ -399,6 +422,11 @@ pub enum VpnAction {
     },
     /// Derruba o túnel WireGuard ativo e remove o kill switch VPN (requer sudo)
     Down,
+    /// Rotaciona a PrivateKey de um arquivo WireGuard/AmneziaWG (.conf) e exibe a nova PublicKey
+    RotateKey {
+        /// Caminho do arquivo WireGuard (.conf)
+        conf: String,
+    },
     /// Mostra o estado do túnel WireGuard e do kill switch VPN
     Status,
 }
@@ -432,4 +460,50 @@ pub enum DesktopAction {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand)]
+pub enum DnsAction {
+    /// Mostra categorias e quantidade de regras ativas no DNS Content Blocker
+    Status,
+    /// Configura categorias de bloqueio DNS (salva em config.toml)
+    Set {
+        #[arg(long)]
+        block_ads: bool,
+        #[arg(long)]
+        block_trackers: bool,
+        #[arg(long)]
+        block_malware: bool,
+        #[arg(long)]
+        block_adult: bool,
+        #[arg(long)]
+        block_gambling: bool,
+        #[arg(long)]
+        block_social: bool,
+        /// Desliga todas as categorias de bloqueio
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Baixa blocklists completas (HaGeZi) através do Tor
+    Update,
+}
+
+#[derive(Subcommand)]
+pub enum SplitTunnelAction {
+    /// Exclui um processo JÁ em execução (PID) do túnel via cgroup v2 (requer sudo)
+    Add { pid: u32 },
+    /// Devolve um processo excluído (PID) para dentro do túnel (requer sudo)
+    Remove { pid: u32 },
+    /// Lista PIDs atualmente excluídos via cgroup v2
+    List,
+    /// Remove todos os processos do split-tunnel (requer sudo)
+    Clear,
+}
+
+#[derive(Subcommand)]
+pub enum SettingsAction {
+    /// Exporta `~/.config/ghost/config.toml` para um arquivo (backup/migração)
+    Export { path: String },
+    /// Valida e importa configurações de um arquivo TOML para `~/.config/ghost/config.toml`
+    Import { path: String },
 }
