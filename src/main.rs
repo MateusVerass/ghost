@@ -14,19 +14,24 @@ mod chaff;
 mod chain;
 mod cli;
 mod config;
+mod desktop;
 mod doctor;
 mod error;
+mod exit_setup;
 mod firewall;
 mod mac;
 mod net;
+mod nft;
 mod panel;
 mod panic;
 mod persona;
 mod proxy;
 mod sandbox;
+mod seccomp;
 mod service;
 mod timesync;
 mod tor;
+mod tun;
 mod vpn;
 mod watchdog;
 
@@ -216,7 +221,31 @@ fn run(cmd: &Command, cfg: &mut Config) -> Result<()> {
         Command::Bypass { cmd } => bypass::exec_bypass(cmd),
         Command::TimeSync { apply } => cmd_timesync(cfg, *apply),
         Command::Panic => panic::execute(cfg),
-        Command::Firefox { persona, clean_exit, exit_proxy, chaff, args } => {
+        Command::Tun { action } => match action {
+            cli::TunAction::Up => tun::up(cfg),
+            cli::TunAction::Down => tun::down(),
+            cli::TunAction::Status => {
+                let st = tun::status();
+                println!(
+                    "tun {}: {} (backend: {}, pid: {})",
+                    tun::TUN_IFACE,
+                    if st.iface_up { "UP" } else { "OFF" },
+                    st.backend.as_deref().unwrap_or("não instalado"),
+                    st.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into())
+                );
+                Ok(())
+            }
+        },
+        Command::ExitSetup { host, port, save } => {
+            exit_setup::generate(cfg, host, *port, *save)?;
+            Ok(())
+        }
+        Command::Desktop { action } => match action {
+            cli::DesktopAction::Install => desktop::install_shortcuts(),
+            cli::DesktopAction::Remove => desktop::remove_shortcuts(),
+            cli::DesktopAction::Bar { json } => desktop::print_bar(cfg, *json),
+        },
+        Command::Firefox { persona, clean_exit, exit_proxy, chaff, ublock, args } => {
             let ep = exit_proxy.as_deref().map(chain::Proxy::parse).transpose()?;
             let code = sandbox::run(
                 cfg,
@@ -224,7 +253,33 @@ fn run(cmd: &Command, cfg: &mut Config) -> Result<()> {
                     persona: persona.clone(),
                     no_gui: args.iter().any(|a| a == "--headless"),
                     tls_only: true,
-                    firefox: true,
+                    browser: Some(sandbox::BrowserKind::Firefox),
+                    ublock: *ublock,
+                    rotate: None,
+                    hostname: None,
+                    keep_home: env_flag_enabled("GHOST_SANDBOX_KEEP_HOME"),
+                    clean_exit: *clean_exit,
+                    exit_proxy: ep,
+                    chaff: *chaff,
+                    cmd: args.clone(),
+                },
+            )?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Command::Browser { kind, persona, clean_exit, exit_proxy, chaff, ublock, args } => {
+            let bk = sandbox::BrowserKind::parse(kind)?;
+            let ep = exit_proxy.as_deref().map(chain::Proxy::parse).transpose()?;
+            let code = sandbox::run(
+                cfg,
+                sandbox::RunOpts {
+                    persona: persona.clone(),
+                    no_gui: args.iter().any(|a| a == "--headless"),
+                    tls_only: true,
+                    browser: Some(bk),
+                    ublock: *ublock,
                     rotate: None,
                     hostname: None,
                     keep_home: env_flag_enabled("GHOST_SANDBOX_KEEP_HOME"),
@@ -257,7 +312,8 @@ fn run(cmd: &Command, cfg: &mut Config) -> Result<()> {
                 sandbox::RunOpts {
                     persona: persona.clone(),
                     no_gui: *no_gui,
-                    firefox: false,
+                    browser: None,
+                    ublock: false,
                     tls_only: !*allow_plain,
                     rotate: *rotate,
                     hostname: hostname.clone(),
@@ -319,16 +375,32 @@ fn cmd_on(cfg: &Config, transparent: bool, no_killswitch: bool, allow_lan: bool,
                 "[i] VPN externa detectada: {ext_vpn} (o Tor já está saindo por dentro dela: VPN → Tor)"
             );
         }
-        if !no_killswitch {
-            firewall::killswitch_on(uid, allow_lan)?;
-            watchdog::arm(true)?;
+        let use_nft = cfg.firewall.backend.eq_ignore_ascii_case("nftables") && nft::is_available();
+        if use_nft && (!no_killswitch || transparent) {
+            let tr = transparent.then_some((cfg.tor.trans_port, cfg.tor.dns_port));
+            firewall::nft_tor_on(uid, allow_lan, tr)?;
+            if !no_killswitch {
+                watchdog::arm(true)?;
+            }
             println!(
-                "[+] kill switch ATIVO (só uid {uid} fala · FORWARD bloqueado · LAN {}) · watchdog ARMADO",
-                if allow_lan { "liberada" } else { "bloqueada" }
+                "[+] firewall nftables ATIVO (table inet ghost · uid {uid} · LAN {} · transparente {})",
+                if allow_lan { "liberada" } else { "bloqueada" },
+                if transparent { "ON" } else { "OFF" }
             );
+        } else {
+            if !no_killswitch {
+                firewall::killswitch_on(uid, allow_lan)?;
+                watchdog::arm(true)?;
+                println!(
+                    "[+] kill switch ATIVO (só uid {uid} fala · FORWARD bloqueado · LAN {}) · watchdog ARMADO",
+                    if allow_lan { "liberada" } else { "bloqueada" }
+                );
+            }
+            if transparent {
+                firewall::transparent_on(uid, cfg.tor.trans_port, cfg.tor.dns_port)?;
+            }
         }
         if transparent {
-            firewall::transparent_on(uid, cfg.tor.trans_port, cfg.tor.dns_port)?;
             // Auto-teste fim-a-fim: garante que DNS + TCP transparentes estão passando de verdade.
             // Se um firewall externo (ex.: nftables do Mullvad) bloquear o REDIRECT, reverte na
             // hora para NUNCA deixar a máquina sem internet!

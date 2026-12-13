@@ -179,9 +179,57 @@ pub enum Command {
         /// Ativa ruído de cobertura anti-IA (DAITA) durante a navegação
         #[arg(long)]
         chaff: bool,
+        /// Carrega uBlock Origin do sistema no perfil efêmero (quando instalado)
+        #[arg(long)]
+        ublock: bool,
         /// URL inicial e/ou argumentos do Firefox (ex.: https://x --private-window)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+    /// Navegador isolado no sandbox (firefox | librewolf | chromium | brave) com perfil efêmero + seccomp + Landlock
+    Browser {
+        /// Navegador: firefox | librewolf | chromium | brave
+        #[arg(default_value = "firefox")]
+        kind: String,
+        /// Identidade isolada (persona)
+        #[arg(long)]
+        persona: Option<String>,
+        /// Saída limpa automática (`Tor → Proxy Limpo` com auto-failover)
+        #[arg(long)]
+        clean_exit: bool,
+        /// Proxy de saída limpa explícito (`socks5://host:port` ou `http://host:port`)
+        #[arg(long)]
+        exit_proxy: Option<String>,
+        /// Ativa ruído de cobertura anti-IA (DAITA) durante a navegação
+        #[arg(long)]
+        chaff: bool,
+        /// Carrega uBlock Origin do sistema no perfil efêmero (quando instalado)
+        #[arg(long)]
+        ublock: bool,
+        /// URL inicial e/ou argumentos extras do navegador
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Interface virtual L3 TUN (`ghost0`) via tun2socks — roteamento moderno sem TransPort (requer sudo)
+    Tun {
+        #[command(subcommand)]
+        action: TunAction,
+    },
+    /// Gera script endurecido para montar SUA própria saída limpa SOCKS5 em uma VPS barata (zero CAPTCHA)
+    ExitSetup {
+        /// IP ou domínio da sua VPS Linux
+        host: String,
+        /// Porta TCP do servidor SOCKS5 na VPS
+        #[arg(short, long, default_value_t = 1080)]
+        port: u16,
+        /// Já grava a URL gerada como `tor.clean_exit` em `~/.config/ghost/config.toml`
+        #[arg(long)]
+        save: bool,
+    },
+    /// Integração com Desktop Linux: atalhos `.desktop` (Browser/Panel/Panic) e indicador de barra (Waybar/Polybar)
+    Desktop {
+        #[command(subcommand)]
+        action: DesktopAction,
     },
     /// Sandbox FAIL-CLOSED por namespaces: app sem rota pra internet, só tor (circuito exclusivo por app)
     Run {
@@ -360,4 +408,28 @@ pub enum SwitchAction {
     On,
     Off,
     Status,
+}
+
+#[derive(Subcommand)]
+pub enum TunAction {
+    /// Cria e ativa a interface virtual `ghost0` conectada ao Tor SOCKS5 (requer sudo)
+    Up,
+    /// Desativa e remove a interface `ghost0` (requer sudo)
+    Down,
+    /// Mostra estado da interface `ghost0` e backend tun2socks disponível
+    Status,
+}
+
+#[derive(Subcommand)]
+pub enum DesktopAction {
+    /// Instala atalhos de menu (`Ghost Browser`, `Ghost Panel`, `Ghost PANIC!`) em ~/.local/share/applications
+    Install,
+    /// Remove os atalhos instalados
+    Remove,
+    /// Imprime indicador compacto para Waybar/Polybar/i3bar/XFCE Panel
+    Bar {
+        /// Formato JSON compatível com Waybar custom module
+        #[arg(long)]
+        json: bool,
+    },
 }

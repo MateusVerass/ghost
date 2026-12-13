@@ -55,6 +55,9 @@ pub struct TorSection {
     /// para evitar bloqueios/CAPTCHAs de exits públicos do Tor no sandbox.
     #[serde(default)]
     pub clean_exit: Option<String>,
+    /// Backend Tor: "tor" (padrão, `/usr/bin/tor`) ou "arti" (Tor 100% em Rust via `arti proxy`).
+    #[serde(default = "default_tor_backend")]
+    pub backend: String,
 }
 
 impl Drop for TorSection {
@@ -83,6 +86,9 @@ fn default_trans() -> u16 {
 fn default_dns() -> u16 {
     DNS_PORT
 }
+fn default_tor_backend() -> String {
+    "tor".to_string()
+}
 
 impl Default for TorSection {
     fn default() -> Self {
@@ -98,6 +104,7 @@ impl Default for TorSection {
             exclude_exit_countries: Vec::new(),
             exclude_nodes: Vec::new(),
             clean_exit: None,
+            backend: default_tor_backend(),
         }
     }
 }
@@ -135,12 +142,28 @@ impl Default for ChaffSection {
 }
 
 /// Opções de firewall para uso contínuo (ex.: VPN em casa).
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FirewallSection {
     /// Libera acesso à rede local (RFC1918: roteador, NAS, impressora, SSH) com kill switch ativo.
     #[serde(default)]
     pub allow_lan: bool,
+    /// Backend do firewall: "auto" (usa nftables se disponível, senão iptables), "nftables" ou "iptables".
+    #[serde(default = "default_fw_backend")]
+    pub backend: String,
+}
+
+fn default_fw_backend() -> String {
+    "auto".to_string()
+}
+
+impl Default for FirewallSection {
+    fn default() -> Self {
+        Self {
+            allow_lan: false,
+            backend: default_fw_backend(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -291,6 +314,20 @@ impl Config {
             return Err(GhostError::Config(
                 "chaff.min_ms deve ser >= 500 e chaff.max_ms >= chaff.min_ms".into(),
             ));
+        }
+        let tb = self.tor.backend.to_ascii_lowercase();
+        if !matches!(tb.as_str(), "tor" | "arti") {
+            return Err(GhostError::Config(format!(
+                "tor.backend inválido: {:?} (use \"tor\" ou \"arti\")",
+                self.tor.backend
+            )));
+        }
+        let fb = self.firewall.backend.to_ascii_lowercase();
+        if !matches!(fb.as_str(), "auto" | "nftables" | "iptables") {
+            return Err(GhostError::Config(format!(
+                "firewall.backend inválido: {:?} (use \"auto\" | \"nftables\" | \"iptables\")",
+                self.firewall.backend
+            )));
         }
         let theme = self.ui.theme.to_ascii_lowercase();
         if !matches!(theme.as_str(), "dark" | "light" | "matrix" | "contrast" | "retro") {

@@ -316,6 +316,7 @@ pub fn killswitch_on(uid: u32, allow_lan: bool) -> Result<()> {
 
 pub fn killswitch_off() -> Result<()> {
     require_root("killswitch off")?;
+    crate::nft::delete_table();
     remove_jump(ipt_bin(), None, CHAIN_KS4);
     remove_jump(ipt6_bin(), None, CHAIN_KS6);
     if !chain_active(ipt_bin(), None, CHAIN_VPN4) {
@@ -387,6 +388,7 @@ pub fn vpn_killswitch_on(
 
 pub fn vpn_killswitch_off() -> Result<()> {
     require_root("vpn down")?;
+    crate::nft::delete_table();
     remove_jump(ipt_bin(), None, CHAIN_VPN4);
     remove_jump(ipt6_bin(), None, CHAIN_VPN6);
     if !chain_active(ipt_bin(), None, CHAIN_KS4) {
@@ -492,9 +494,41 @@ pub fn transparent_on(uid: u32, trans_port: u16, dns_port: u16) -> Result<()> {
     Ok(())
 }
 
+/// Resolve se deve usar o backend nativo `nftables` conforme `config.toml`.
+pub fn use_nftables(cfg: &crate::config::Config) -> bool {
+    match cfg.firewall.backend.to_ascii_lowercase().as_str() {
+        "nftables" => true,
+        "iptables" => false,
+        _ => crate::nft::is_available(),
+    }
+}
+
+pub fn backend_label(cfg: &crate::config::Config) -> &'static str {
+    if use_nftables(cfg) {
+        "nftables"
+    } else {
+        "iptables"
+    }
+}
+
+/// Aplica kill switch (+ proxy transparente opcional) via `nftables` nativo (`table inet ghost`).
+pub fn nft_tor_on(
+    tor_uid: u32,
+    allow_lan: bool,
+    transparent: Option<(u16, u16)>,
+) -> Result<()> {
+    require_root("killswitch/transparent (nftables)")?;
+    if transparent.is_some() {
+        pin_local_resolv_conf();
+    }
+    let bypass_gid = crate::bypass::lookup_bypass_gid();
+    crate::nft::apply_tor(tor_uid, bypass_gid, allow_lan, transparent)
+}
+
 pub fn transparent_off() -> Result<()> {
     require_root("transparent off")?;
     restore_resolv_conf();
+    crate::nft::delete_table();
     remove_jump(ipt_bin(), Some("nat"), CHAIN_NAT);
     remove_jump(ipt_bin(), None, CHAIN_T4);
     remove_jump(ipt6_bin(), None, CHAIN_T6);
@@ -619,11 +653,15 @@ pub fn panic_lockdown_on() -> Result<()> {
     for hook in ["INPUT", "OUTPUT", "FORWARD"] {
         ensure_jump_first_on(ipt6_bin(), None, hook, CHAIN_PANIC6)?;
     }
+    if crate::nft::is_available() {
+        let _ = crate::nft::apply_panic();
+    }
     Ok(())
 }
 
 pub fn panic_lockdown_off() -> Result<()> {
     require_root("off")?;
+    crate::nft::delete_table();
     for hook in ["INPUT", "OUTPUT", "FORWARD"] {
         remove_jump_on(ipt_bin(), None, hook, CHAIN_PANIC4);
         remove_jump_on(ipt6_bin(), None, hook, CHAIN_PANIC6);
@@ -656,14 +694,20 @@ pub fn state() -> State {
     if !daemon::is_root() {
         return State::default();
     }
-    let ks4 = chain_active(ipt_bin(), None, CHAIN_KS4);
-    let ks6 = chain_active(ipt6_bin(), None, CHAIN_KS6);
-    let nat = chain_active(ipt_bin(), Some("nat"), CHAIN_NAT);
-    let t4 = chain_active(ipt_bin(), None, CHAIN_T4);
-    let t6 = chain_active(ipt6_bin(), None, CHAIN_T6);
-    let vpn4 = chain_active(ipt_bin(), None, CHAIN_VPN4);
-    let vpn6 = chain_active(ipt6_bin(), None, CHAIN_VPN6);
-    let panic = chain_active(ipt_bin(), None, CHAIN_PANIC4) || chain_active(ipt6_bin(), None, CHAIN_PANIC6);
+    let nft_ks = crate::nft::chain_active("ks_output");
+    let nft_nat = crate::nft::chain_active("trans_nat");
+    let nft_vpn = crate::nft::chain_active("vpn_output");
+    let nft_panic = crate::nft::chain_active("panic_output");
+    let ks4 = chain_active(ipt_bin(), None, CHAIN_KS4) || nft_ks;
+    let ks6 = chain_active(ipt6_bin(), None, CHAIN_KS6) || nft_ks;
+    let nat = chain_active(ipt_bin(), Some("nat"), CHAIN_NAT) || nft_nat;
+    let t4 = chain_active(ipt_bin(), None, CHAIN_T4) || nft_nat;
+    let t6 = chain_active(ipt6_bin(), None, CHAIN_T6) || nft_nat;
+    let vpn4 = chain_active(ipt_bin(), None, CHAIN_VPN4) || nft_vpn;
+    let vpn6 = chain_active(ipt6_bin(), None, CHAIN_VPN6) || nft_vpn;
+    let panic = chain_active(ipt_bin(), None, CHAIN_PANIC4)
+        || chain_active(ipt6_bin(), None, CHAIN_PANIC6)
+        || nft_panic;
     State {
         known: true,
         ks4,

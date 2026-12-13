@@ -199,6 +199,9 @@ struct Data {
     tick: u64,
     // estado
     killswitch: bool,
+    vpn_label: Option<String>,
+    chaff_on: bool,
+    fw_backend: String,
     nym_count: u32,
     profile: Option<Profile>,
     profile_gen: u64,
@@ -408,6 +411,11 @@ fn restore_terminal() {
 
 fn refresh_stats(cfg: &Config, d: &mut Data) {
     d.killswitch = crate::firewall::is_active();
+    d.vpn_label = crate::vpn::load_state()
+        .filter(|st| std::path::Path::new(&format!("/sys/class/net/{}", st.iface)).exists())
+        .map(|st| st.iface);
+    d.chaff_on = cfg.chaff.enabled;
+    d.fw_backend = crate::firewall::backend_label(cfg).to_string();
     d.bridges = if crate::bridges::enabled(cfg) {
         let lines = crate::bridges::effective_lines(cfg);
         let t = crate::bridges::transports_needed(&lines).join("/");
@@ -643,6 +651,8 @@ fn cycle_profile(cfg: &Config, d: &mut Data) {
 // --------------------------------------------------------------- loop ----
 
 pub fn run(cfg: &Config, theme: Option<&str>, compact: bool) -> Result<()> {
+    let mut cfg_live = cfg.clone();
+    let cfg = &mut cfg_live;
     // Panic hook garante restauração do terminal mesmo em caso de panic
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -791,6 +801,43 @@ pub fn run(cfg: &Config, theme: Option<&str>, compact: bool) -> Result<()> {
                                 }
                             }
                         }
+                        KeyCode::Char('c') => {
+                            cfg.chaff.enabled = !cfg.chaff.enabled;
+                            match cfg.save() {
+                                Ok(_) => {
+                                    d.chaff_on = cfg.chaff.enabled;
+                                    d.log(format!(
+                                        "DAITA chaff: {} (salvo em config.toml)",
+                                        if cfg.chaff.enabled { "LIGADO" } else { "DESLIGADO" }
+                                    ));
+                                }
+                                Err(e) => d.log(format!("chaff erro: {e}")),
+                            }
+                        }
+                        KeyCode::Char('b') => {
+                            cfg.bridges.enabled = !cfg.bridges.enabled;
+                            match cfg.save() {
+                                Ok(_) => {
+                                    d.last_refresh = None;
+                                    d.log(format!(
+                                        "bridges: {} (aperte 's' 2x para reiniciar Tor)",
+                                        if cfg.bridges.enabled { "LIGADO" } else { "DESLIGADO" }
+                                    ));
+                                }
+                                Err(e) => d.log(format!("bridges erro: {e}")),
+                            }
+                        }
+                        KeyCode::Char('v') => {
+                            let vpn_iface = crate::vpn::load_state()
+                                .filter(|st| std::path::Path::new(&format!("/sys/class/net/{}", st.iface)).exists())
+                                .map(|st| st.iface);
+                            let tst = crate::tun::status();
+                            d.log(format!(
+                                "VPN: {} · TUN ghost0: {}",
+                                vpn_iface.unwrap_or_else(|| "desligada (sudo ghost vpn up <conf>)".into()),
+                                if tst.iface_up { "UP" } else { "OFF" }
+                            ));
+                        }
                         _ => {}
                     }
                 }
@@ -841,10 +888,21 @@ fn header_lines(d: &Data) -> Vec<Line<'static>> {
         line1.push(Span::raw(" "));
         line1.push(pill("KILLSWITCH", t.on_accent, t.warn));
     }
+    if let Some(ref iface) = d.vpn_label {
+        line1.push(Span::raw(" "));
+        line1.push(Span::styled(
+            format!(" VPN:{iface} "),
+            Style::default().fg(t.on_accent).bg(t.up).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if d.chaff_on {
+        line1.push(Span::raw(" "));
+        line1.push(pill("DAITA", t.on_accent, t.accent));
+    }
     let up = d.elapsed().as_secs();
     let line2 = Line::from(vec![
         Span::styled(format!(" {} ", d.profile_name()), Style::default().fg(t.text).bg(t.surface).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("  modo {} · uptime {}m{:02}s · nyms {}", d.mode_label, up / 60, up % 60, d.nym_count), dim(t)),
+        Span::styled(format!("  modo {} · fw {} · uptime {}m{:02}s · nyms {}", d.mode_label, d.fw_backend, up / 60, up % 60, d.nym_count), dim(t)),
     ]);
     vec![Line::from(line1), line2]
 }

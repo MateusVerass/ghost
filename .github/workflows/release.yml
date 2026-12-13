@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build Linux Release & .deb
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test --all-targets
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package tarball & .deb
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          cp target/release/ghost dist/ghost-linux-x86_64
+          tar -czf "dist/ghost-${VERSION}-linux-x86_64.tar.gz" -C target/release ghost
+          bash packaging/build-deb.sh "${VERSION}"
+          mv "ghost_${VERSION}_amd64.deb" dist/
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/ghost-linux-x86_64
+            dist/ghost-*-linux-x86_64.tar.gz
+            dist/ghost_*_amd64.deb
+            dist/SHA256SUMS.txt

@@ -503,6 +503,118 @@ fn write_secure_file(path: &Path, data: &[u8], mode: u32, owner: Option<(u32, u3
     Ok(())
 }
 
+/// Localiza o binário `arti` (implementação oficial do Tor em Rust) no PATH ou locais padrão.
+pub fn arti_bin() -> Option<PathBuf> {
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let p = dir.join("arti");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for c in ["/usr/local/bin/arti", "/usr/bin/arti"] {
+        let p = Path::new(c);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Gera configuração `arti.toml` isolada para o backend Tor 100% Rust (`tor.backend = "arti"`).
+pub fn render_arti_toml(cfg: &Config, profile: &Profile) -> String {
+    let state_dir = profile.data_dir().join("arti-state");
+    let cache_dir = profile.data_dir().join("arti-cache");
+    let socks = profile.socks_port.unwrap_or(cfg.tor.socks_port);
+    let dns = profile.dns_port.unwrap_or(cfg.tor.dns_port);
+    format!(
+        "# Gerado automaticamente pelo ghost (backend Arti 100% Rust)\n\
+         [storage]\n\
+         state_dir = \"{state}\"\n\
+         cache_dir = \"{cache}\"\n\n\
+         [proxy]\n\
+         socks_listen = [\"127.0.0.1:{socks}\"]\n\
+         dns_listen = [\"127.0.0.1:{dns}\"]\n\n\
+         [address_filter]\n\
+         allow_onion_addrs = true\n",
+        state = state_dir.display(),
+        cache = cache_dir.display(),
+    )
+}
+
+/// Inicia o backend `arti proxy` (Tor 100% Rust) e aguarda a porta SOCKS5 ficar pronta.
+fn start_arti(cfg: &Config, profile: &Profile) -> Result<TorHandle> {
+    let bin = arti_bin().ok_or_else(|| {
+        GhostError::Tor(
+            "tor.backend = \"arti\" configurado, mas o binário `arti` não foi encontrado (instale: cargo install arti)"
+                .into(),
+        )
+    })?;
+    let data_dir = profile.data_dir();
+    fs::create_dir_all(data_dir.join("arti-state")).map_err(GhostError::Io)?;
+    fs::create_dir_all(data_dir.join("arti-cache")).map_err(GhostError::Io)?;
+    fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).map_err(GhostError::Io)?;
+
+    let arti_cfg = profile.base_dir.join("arti.toml");
+    let content = render_arti_toml(cfg, profile);
+    write_secure_file(&arti_cfg, content.as_bytes(), 0o600, None)?;
+
+    let log_file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(profile.log_path())
+        .map_err(GhostError::Io)?;
+    let log_err = log_file.try_clone().map_err(GhostError::Io)?;
+
+    let mut child = Command::new(&bin)
+        .args(["proxy", "-c", &arti_cfg.to_string_lossy()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err))
+        .spawn()
+        .map_err(|e| GhostError::Tor(format!("falha ao iniciar arti ({}): {e}", bin.display())))?;
+
+    let pid = child.id();
+    let socks_port = profile.socks_port.unwrap_or(cfg.tor.socks_port);
+    let mut ready = false;
+    for _ in 0..60 {
+        if let Ok(Some(st)) = child.try_wait() {
+            return Err(GhostError::Tor(format!(
+                "arti encerrou prematuramente ({st}); veja {}",
+                profile.log_path().display()
+            )));
+        }
+        if std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], socks_port)),
+            Duration::from_millis(300),
+        )
+        .is_ok()
+        {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    if !ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(GhostError::Tor(format!(
+            "timeout aguardando Arti SOCKS5 na porta {socks_port}; veja {}",
+            profile.log_path().display()
+        )));
+    }
+    let state = State {
+        pid,
+        mode: if profile.privileged { Mode::Privileged } else { Mode::User },
+        profile: profile.name.clone(),
+    };
+    let json = serde_json::to_string_pretty(&state).map_err(|e| GhostError::Other(e.to_string()))?;
+    write_secure_file(&profile.state_path(), json.as_bytes(), 0o640, None)?;
+    Ok(TorHandle { state, child })
+}
+
 /// Inicia a instância do profile. Bloqueia até o bootstrap chegar a 100%.
 pub fn start(cfg: &Config, profile: &Profile) -> Result<TorHandle> {
     profile.check_socket_paths()?;
@@ -514,6 +626,9 @@ pub fn start(cfg: &Config, profile: &Profile) -> Result<TorHandle> {
             "profile '{}' já está rodando (ghost stop antes, ou use ghost status)",
             profile.name
         )));
+    }
+    if cfg.tor.backend.eq_ignore_ascii_case("arti") {
+        return start_arti(cfg, profile);
     }
 
     let data_dir = profile.data_dir();

@@ -6,12 +6,12 @@
   <img src="https://img.shields.io/badge/Rust-2021-orange?style=flat-square&logo=rust" alt="Rust" />
   <img src="https://img.shields.io/badge/Platform-Linux-informational?style=flat-square&logo=linux" alt="Linux" />
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Tests-42%20passing-brightgreen?style=flat-square" alt="42 Tests Passing" />
+  <img src="https://github.com/MateusVerass/ghost/actions/workflows/ci.yml/badge.svg" alt="CI" />
 </p>
 
 # ghost
 
-**OPSEC toolkit de anonimato para Linux em Rust** — sandbox de aplicações *fail-closed* via namespaces + Landlock (com circuito Tor exclusivo por execução e **saída limpa anti-CAPTCHA**), identidades Tor isoladas (personas), kill switch atômico + **split-tunneling por app** (`ghost bypass`), VPN **WireGuard / AmneziaWG** integrada (`VPN → Tor`), bridges **Snowflake WebRTC zero-config**, ruído anti-IA (**DAITA chaff**), sincronização de hora via Tor e painel TUI ao vivo.
+**OPSEC toolkit de anonimato para Linux em Rust** — sandbox de aplicações *fail-closed* via **namespaces + Landlock + seccomp-bpf** (circuito Tor exclusivo por execução, multi-navegador e **saída limpa com auto-failover**), backend **Tor / Arti (Rust)**, firewall atômico **`nftables` / `iptables`**, interface virtual **TUN (`ghost0`)**, **split-tunneling por app** (`ghost bypass`), VPN **WireGuard / AmneziaWG**, bridges **Snowflake WebRTC**, ruído anti-IA (**DAITA chaff**), integração Desktop/Waybar e painel TUI ao vivo.
 
 ---
 
@@ -123,20 +123,21 @@ DNS 0/2 vazam ✓               │        │           ⢰⡇  ││         
  N ova identidade   L eak   I Ps   P ersona   S tart/stop   T ema   ? ajuda   Q sair
 ```
 
-Teclas: `N` nova identidade · `L` leak test DNS · `I` reconsultar IPs · `P` trocar persona · `S` ligar/parar Tor · `T` tema (`dark`, `light`, `matrix`, `contrast`, `retro`) · `?` ajuda · `Q` sair.
+Teclas: `N` nova identidade · `L` leak test DNS · `I` reconsultar IPs · `P` trocar persona · `S` ligar/parar Tor · `C` alternar DAITA chaff · `B` alternar bridges · `V` status VPN/TUN · `T` tema · `?` ajuda · `Q` sair.
 
 ---
 
 ## Principais recursos
 
-- **Sandbox *fail-closed* + Circuito Exclusivo (`ghost run` / `ghost firefox`):** namespaces + **Landlock** + token `IsolateSOCKSAuth` único por execução (dois apps abertos nunca dividem o mesmo circuito Tor, estilo Whonix). Exige **TLS (`ClientHello`) ou `.onion`** por padrão.
-- **Saída Limpa Anti-Bloqueio (`--clean-exit` / `--exit-proxy`):** encadeia nativamente **`App → Tor (3 saltos) → Saída Limpa → Site`** dentro do sandbox — abre sites com Cloudflare/bloqueio de Tor sem expor seu IP nem texto claro ao proxy final (`.onion` continua direto no Tor).
+- **Sandbox *fail-closed* + Seccomp-BPF (`ghost run` / `ghost browser`):** namespaces + **Landlock** + **seccomp-bpf** (bloqueia `io_uring`, `bpf`, `ptrace`, `userfaultfd`, `unshare`, módulos do kernel) + token `IsolateSOCKSAuth` único por execução. Suporta **Firefox, LibreWolf, Chromium e Brave** com perfil efêmero e `--ublock`.
+- **Saída Limpa com Auto-Failover & VPS Própria (`--clean-exit` / `ghost exit-setup`):** encadeia **`App → Tor (3 saltos) → Saída Limpa → Site`** com rotação automática se um proxy cair, ou gera em 1 comando um nó SOCKS5 próprio endurecido (`microsocks`) na sua VPS.
+- **Firewall `nftables` Nativo, Interface `TUN` & Backend `Arti`:** suporte a `firewall.backend = "nftables"` (`table inet ghost`), interface L3 `ghost0` (`sudo ghost tun up`) e backend Tor 100% em Rust (`tor.backend = "arti"`).
 - **Split-Tunneling por Processo (`sudo ghost bypass -- <app>`):** executa apenas o processo autorizado fora do Tor/kill switch via `xt_owner` (`--gid-owner ghost-bypass`) derrubando root para o seu usuário, ideal para apps UDP, bancos ou streaming.
 - **Bridges Snowflake Zero-Config (`ghost bridges enable --snowflake`):** disfarça o tráfego Tor de chamada de vídeo WebRTC sem precisar buscar nem colar linhas manuais (além de `obfs4` e `webtunnel` via `lyrebird`).
 - **Proteção Anti-IA estilo DAITA (`--chaff`):** injeta rajadas TLS com *padding* RFC 7685 aleatório pelo túnel para embaralhar *Website Fingerprinting* por tempo/volume no ISP.
 - **VPN WireGuard & AmneziaWG (`ghost vpn`):** detecta automaticamente configs **AmneziaWG** (`awg-quick`, anti-DPI) ou WireGuard padrão (`wg-quick`) com kill switch dedicado (`GHOST_VPN4/6` + `FORWARD`).
-- **`ghost time-sync` & `sudo ghost panic`:** sincronização de relógio por consenso HTTPS sobre Tor (mediana de 5 fontes, sem NTP UDP, automática no watchdog) e botão de lockdown instantâneo + limpeza de sessão/MAC.
-- **Personas, Watchdog & Boot Automático (`ghost persona` / `ghost service --system`):** sobe tudo sozinho no boot e se auto-recupera se o Tor cair ou regras sumirem.
+- **`ghost time-sync`, `sudo ghost panic` & `ghost desktop`:** sincronização de relógio HTTPS sobre Tor, lockdown de emergência, atalhos `.desktop` e módulo JSON para **Waybar / Polybar / XFCE**.
+- **CI/CD & Empacotamento `.deb`:** GitHub Actions com `cargo test`, `clippy`, `cargo audit`, releases automáticos e `packaging/build-deb.sh`.
 
 ---
 
@@ -146,6 +147,10 @@ Teclas: `N` nova identidade · `L` leak test DNS · `I` reconsultar IPs · `P` t
 |---|---|
 | `ghost on [--allow-lan] [--chaff]` / `ghost off` | Liga tudo (com watchdog automático sob `sudo`) / desfaz tudo |
 | `ghost firefox [--clean-exit] [--chaff] [URL]` | Firefox efêmero isolado (com saída limpa opcional sem CAPTCHA) |
+| `ghost browser <firefox\|librewolf\|chromium\|brave> [--clean-exit] [--ublock]` | Navegador isolado com perfil efêmero, Landlock + seccomp-bpf e failover |
+| `ghost exit-setup <VPS_IP> [--port 1080] [--save]` | Gera script endurecido para montar sua própria saída limpa SOCKS5 |
+| `sudo ghost tun up\|down\|status` | Interface virtual L3 `ghost0` via `tun2socks` |
+| `ghost desktop install\|remove\|bar [--json]` | Atalhos `.desktop` (Browser/Panel/Panic) e indicador Waybar/Polybar |
 | `ghost run [--clean-exit] [--chaff] [--persona X] [--no-gui] -- <cmd>` | Executa app no sandbox fail-closed com circuito próprio |
 | `sudo ghost bypass -- <cmd>` | Roda um app específico fora do Tor sem desligar o kill switch |
 | `ghost bridges enable --snowflake` · `--bridge LINE` · `disable` · `status` | Bridges WebRTC zero-config ou `obfs4`/`webtunnel` |

@@ -617,14 +617,99 @@ pub fn write_outputs(cfg: &Config, run: &RunResult, top: usize) -> Result<Output
     Ok(Outputs { list, best_conf, per_proxy_dir })
 }
 
-/// Seleciona automaticamente um proxy de saída limpa funcional (`Tor → Proxy → Site`)
-/// para contornar bloqueios/CAPTCHAs de exits do Tor:
+/// Pool rotativo de proxies de saída limpa (`Tor → Proxy Limpo → Site`) com
+/// failover automático em tempo real: se o proxy atual cair ou der timeout,
+/// marca-o em cooldown (60s) e gira transparentemente para o próximo saudável.
+#[derive(Debug)]
+pub struct ExitPool {
+    entries: Vec<ExitEntry>,
+    cursor: usize,
+}
+
+#[derive(Debug)]
+struct ExitEntry {
+    proxy: Proxy,
+    failures: u32,
+    cooldown_until: Option<Instant>,
+}
+
+impl ExitPool {
+    pub fn new(proxies: Vec<Proxy>) -> Self {
+        let entries = proxies
+            .into_iter()
+            .map(|proxy| ExitEntry { proxy, failures: 0, cooldown_until: None })
+            .collect();
+        Self { entries, cursor: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Retorna o próximo proxy saudável (pulando os em cooldown; se todos estiverem
+    /// em cooldown, retorna o de menor contagem de falhas para tentar recuperação).
+    pub fn current(&mut self) -> Option<(usize, Proxy)> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        let n = self.entries.len();
+        for offset in 0..n {
+            let idx = (self.cursor + offset) % n;
+            let ready = self.entries[idx]
+                .cooldown_until
+                .map(|until| now >= until)
+                .unwrap_or(true);
+            if ready {
+                self.cursor = idx;
+                return Some((idx, self.entries[idx].proxy.clone()));
+            }
+        }
+        // Todos em cooldown: escolhe o que menos falhou
+        let best = self
+            .entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, e)| e.failures)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        self.cursor = best;
+        Some((best, self.entries[best].proxy.clone()))
+    }
+
+    /// Marca sucesso no índice usado (limpa falhas e cooldown).
+    pub fn mark_ok(&mut self, idx: usize) {
+        if let Some(e) = self.entries.get_mut(idx) {
+            e.failures = 0;
+            e.cooldown_until = None;
+        }
+    }
+
+    /// Marca falha no índice usado, coloca em cooldown progressivo e avança o cursor.
+    pub fn mark_failed(&mut self, idx: usize) -> Option<Proxy> {
+        let n = self.entries.len();
+        if let Some(e) = self.entries.get_mut(idx) {
+            e.failures = e.failures.saturating_add(1);
+            let secs = (30u64 * e.failures.min(4) as u64).min(180);
+            e.cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
+        }
+        if n > 1 {
+            self.cursor = (idx + 1) % n;
+            self.current().map(|(_, p)| p)
+        } else {
+            None
+        }
+    }
+}
+
+/// Seleciona automaticamente um POOL de proxies de saída limpa funcionais
+/// (`Tor → Proxy → Site`) para failover automático sem derrubar a navegação:
 /// 1) `cfg.tor.clean_exit` se definido na config;
-/// 2) primeiro proxy vivo salvo em `~/.config/ghost/proxies.txt`;
+/// 2) até 6 proxies vivos salvos em `~/.config/ghost/proxies.txt`;
 /// 3) busca e valida automaticamente um lote rápido via Tor e salva em `proxies.txt`.
-pub fn resolve_clean_exit(cfg: &Config) -> Result<Proxy> {
+pub fn resolve_clean_exit_pool(cfg: &Config) -> Result<Vec<Proxy>> {
     if let Some(ref url) = cfg.tor.clean_exit {
-        return Proxy::parse(url);
+        return Ok(vec![Proxy::parse(url)?]);
     }
     if cfg.tor.socks_port == 0 {
         return Err(GhostError::Config(
@@ -633,16 +718,23 @@ pub fn resolve_clean_exit(cfg: &Config) -> Result<Proxy> {
     }
     let saved_path = config::config_dir()?.join("proxies.txt");
     if let Ok(raw) = std::fs::read_to_string(&saved_path) {
-        for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut live = Vec::new();
+        for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()).take(12) {
             if let Ok(p) = Proxy::parse(line) {
                 let cand = Candidate { proxy: p.clone(), country: None, org: None };
-                if check_candidate(&cand, cfg.tor.socks_port, Duration::from_secs(6)).is_ok() {
-                    return Ok(p);
+                if check_candidate(&cand, cfg.tor.socks_port, Duration::from_secs(5)).is_ok() {
+                    live.push(p);
+                    if live.len() >= 6 {
+                        break;
+                    }
                 }
             }
         }
+        if !live.is_empty() {
+            return Ok(live);
+        }
     }
-    eprintln!("[*] buscando saída limpa funcional via Tor (anti-bloqueio Cloudflare/sites)...");
+    eprintln!("[*] buscando pool de saída limpa via Tor (anti-bloqueio Cloudflare + failover automático)...");
     let fast_filters = Filters {
         protocol: Some(ProxyKind::Socks5),
         limit: 60,
@@ -663,20 +755,41 @@ pub fn resolve_clean_exit(cfg: &Config) -> Result<Proxy> {
             run(cfg, &any_proto)?
         }
     };
-    let best = res
+    let pool: Vec<Proxy> = res
         .validated
-        .first()
-        .ok_or_else(|| GhostError::Net("nenhuma saída limpa funcional encontrada agora — tente novamente ou passe `--exit-proxy URL`".into()))?
-        .cand
-        .proxy
-        .clone();
-    let _ = write_outputs(cfg, &res, 5);
-    Ok(best)
+        .iter()
+        .take(6)
+        .map(|v| v.cand.proxy.clone())
+        .collect();
+    if pool.is_empty() {
+        return Err(GhostError::Net(
+            "nenhuma saída limpa funcional encontrada agora — tente novamente ou passe `--exit-proxy URL`".into(),
+        ));
+    }
+    let _ = write_outputs(cfg, &res, 6);
+    Ok(pool)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_pool_rotates_on_failure_and_recovers_on_ok() {
+        let p1 = Proxy::parse("socks5://1.1.1.1:1080").unwrap();
+        let p2 = Proxy::parse("socks5://2.2.2.2:1080").unwrap();
+        let mut pool = ExitPool::new(vec![p1.clone(), p2.clone()]);
+        let (i1, first) = pool.current().unwrap();
+        assert_eq!(i1, 0);
+        assert_eq!(first.host, "1.1.1.1");
+
+        let next = pool.mark_failed(i1).unwrap();
+        assert_eq!(next.host, "2.2.2.2");
+        let (i2, second) = pool.current().unwrap();
+        assert_eq!(i2, 1);
+        assert_eq!(second.host, "2.2.2.2");
+        pool.mark_ok(i2);
+    }
 
     #[test]
     fn base64_rfc4648_vectors() {

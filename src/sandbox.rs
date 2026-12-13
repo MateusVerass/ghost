@@ -21,7 +21,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -59,14 +59,87 @@ fn waitpid_retry(pid: libc::pid_t, status: &mut libc::c_int, flags: libc::c_int)
     }
 }
 
+/// Navegador isolado suportado pelo `ghost browser` / `ghost firefox`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserKind {
+    Firefox,
+    LibreWolf,
+    Chromium,
+    Brave,
+}
+
+impl BrowserKind {
+    pub fn parse(name: &str) -> Result<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "firefox" | "ff" => Ok(Self::Firefox),
+            "librewolf" | "lw" => Ok(Self::LibreWolf),
+            "chromium" | "chrome" | "google-chrome" => Ok(Self::Chromium),
+            "brave" | "brave-browser" => Ok(Self::Brave),
+            other => Err(GhostError::Config(format!(
+                "navegador desconhecido: '{other}' (use: firefox | librewolf | chromium | brave)"
+            ))),
+        }
+    }
+
+    /// Resolve o binário real instalado no sistema para este navegador.
+    pub fn resolve_bin(self) -> Option<&'static str> {
+        let candidates: &[&str] = match self {
+            Self::Firefox => &["firefox-esr", "firefox"],
+            Self::LibreWolf => &["librewolf"],
+            Self::Chromium => &["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"],
+            Self::Brave => &["brave-browser", "brave"],
+        };
+        for bin in candidates {
+            if find_in_path(bin).is_some() {
+                return Some(bin);
+            }
+        }
+        None
+    }
+
+    pub fn is_gecko(self) -> bool {
+        matches!(self, Self::Firefox | Self::LibreWolf)
+    }
+}
+
+fn find_in_path(bin: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let full = dir.join(bin);
+        if full.is_file() {
+            return Some(full);
+        }
+    }
+    None
+}
+
+/// Procura uBlock Origin instalado no sistema para pré-carregar no perfil efêmero.
+fn find_system_ublock_xpi() -> Option<PathBuf> {
+    let candidates = [
+        "/usr/share/webext/ublock-origin",
+        "/usr/share/mozilla/extensions/{ec8030f7-c20a-464f-9b0e-13a3a9e97384}/uBlock0@raymondhill.net.xpi",
+        "/usr/share/mozilla/extensions/{ec8030f7-c20a-464f-9b0e-13a3a9e97384}/uBlock0@raymondhill.net",
+        "/usr/lib/firefox-esr/distribution/extensions/uBlock0@raymondhill.net.xpi",
+    ];
+    for c in candidates {
+        let p = Path::new(c);
+        if p.exists() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
 pub struct RunOpts {
     pub persona: Option<String>,
     /// Só portas TLS + .onion: HTTP puro vira falha fechada (E2E garantido).
     pub tls_only: bool,
     /// Sem X11/Wayland (máximo isolamento: sem keylog/screenshot via X, sem sockets abstratos).
     pub no_gui: bool,
-    /// `ghost firefox`: perfil efêmero com proxy do túnel + prefs de anonimato.
-    pub firefox: bool,
+    /// `ghost firefox` / `ghost browser`: perfil efêmero com proxy do túnel + prefs de anonimato.
+    pub browser: Option<BrowserKind>,
+    /// Carrega uBlock Origin do sistema no perfil efêmero quando disponível.
+    pub ublock: bool,
     /// Nova identidade (NEWNYM) a cada N segundos enquanto o app roda.
     pub rotate: Option<u64>,
     pub hostname: Option<String>,
@@ -83,16 +156,25 @@ pub struct RunOpts {
 
 /// Executa o comando dentro do sandbox; devolve o exit code do app.
 pub fn run(cfg: &Config, opts: RunOpts) -> Result<i32> {
-    if !opts.firefox && opts.cmd.is_empty() {
+    if opts.browser.is_none() && opts.cmd.is_empty() {
         return Err(GhostError::Config("informe o comando: ghost run [--persona X] -- <cmd> [args]".into()));
     }
-    if opts.firefox {
+    if let Some(bk) = opts.browser {
+        if bk.resolve_bin().is_none() {
+            return Err(GhostError::Config(format!(
+                "navegador {:?} não encontrado no PATH — instale-o ou tente outro (firefox | librewolf | chromium | brave)",
+                bk
+            )));
+        }
         for a in &opts.cmd {
-            if matches!(a.as_str(), "--profile" | "-P" | "--profile-manager" | "-profile")
-                || a.starts_with("--profile=")
+            if matches!(
+                a.as_str(),
+                "--profile" | "-P" | "--profile-manager" | "-profile" | "--user-data-dir"
+            ) || a.starts_with("--profile=")
+                || a.starts_with("--user-data-dir=")
             {
                 return Err(GhostError::Config(
-                    "não é permitido sobrescrever --profile no `ghost firefox` (o perfil é sempre efêmero)".into(),
+                    "não é permitido sobrescrever o perfil no navegador isolado (o perfil é sempre efêmero)".into(),
                 ));
             }
         }
@@ -129,15 +211,27 @@ pub fn run(cfg: &Config, opts: RunOpts) -> Result<i32> {
         )));
     }
 
-    // Resolve saída limpa (`Tor → Proxy Limpo`) se pedida na CLI ou na config
-    if opts.exit_proxy.is_none() && (opts.clean_exit || cfg.tor.clean_exit.is_some()) {
-        let p = crate::proxy::resolve_clean_exit(cfg)?;
+    // Resolve pool de saída limpa (`Tor → Proxy Limpo`, com failover automático)
+    let exit_pool: Vec<crate::chain::Proxy> = if let Some(ref p) = opts.exit_proxy {
         eprintln!(
-            "[+] saída limpa ativa: Tor → {}://{}:{} (.onion continua direto no Tor)",
+            "[+] saída limpa explícita: Tor → {}://{}:{} (.onion continua direto no Tor)",
             p.kind, p.host, p.port
         );
-        opts.exit_proxy = Some(p);
-    }
+        vec![p.clone()]
+    } else if opts.clean_exit || cfg.tor.clean_exit.is_some() {
+        let pool = crate::proxy::resolve_clean_exit_pool(cfg)?;
+        let first = &pool[0];
+        eprintln!(
+            "[+] saída limpa ativa ({} nó(s) com auto-failover): Tor → {}://{}:{} (.onion direto no Tor)",
+            pool.len(),
+            first.kind,
+            first.host,
+            first.port
+        );
+        pool
+    } else {
+        Vec::new()
+    };
 
     // Token único por execução (Whonix-style stream isolation via IsolateSOCKSAuth):
     // dois apps abertos ao mesmo tempo NUNCA compartilham o mesmo circuito/exit Tor.
@@ -169,7 +263,7 @@ pub fn run(cfg: &Config, opts: RunOpts) -> Result<i32> {
     }
     if pid == 0 {
         unsafe { libc::close(plife[1]) };
-        let code = match sandbox_child(&opts, &socks_sock, &tmp, &hostname, &iso_token, plife[0]) {
+        let code = match sandbox_child(&opts, &socks_sock, &tmp, &hostname, &iso_token, &exit_pool, plife[0]) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("[sandbox] {e}");
@@ -283,6 +377,7 @@ fn sandbox_child(
     tmp: &Path,
     hostname: &str,
     iso_token: &str,
+    exit_pool: &[crate::chain::Proxy],
     parent_life: i32,
 ) -> Result<i32> {
     let as_root = unsafe { libc::geteuid() == 0 };
@@ -352,7 +447,7 @@ fn sandbox_child(
                 libc::_exit(0);
             });
         }
-        relay(socks_sock, opts.tls_only, iso_token, opts.exit_proxy.clone());
+        relay(socks_sock, opts.tls_only, iso_token, exit_pool.to_vec());
         unsafe { libc::_exit(0) };
     }
     unsafe { libc::close(life[0]) }; // setup fica só com a ponta de escrita
@@ -416,42 +511,39 @@ fn sandbox_child(
             }
         }
         let env = build_env(&home, &tmp.join("tmp").display().to_string(), hostname, &run_dir, opts.no_gui);
-        let cmd: Vec<String> = if opts.firefox {
-            // perfil SEMPRE no tmpfs efêmero (0700, 256MB): cada run = identidade nova
-            let profile = Path::new(&home).join("ff-prof");
-            if let Err(e) = std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&profile)
-                .and_then(|_| std::fs::write(profile.join("user.js"), firefox_prefs()))
-            {
-                eprintln!("[sandbox] perfil firefox: {e}");
-                unsafe { libc::_exit(125) };
+        let cmd: Vec<String> = if let Some(bk) = opts.browser {
+            match build_browser_cmd(bk, Path::new(&home), opts.ublock, &opts.cmd) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("[sandbox] navegador: {e}");
+                    unsafe { libc::_exit(125) };
+                }
             }
-            let mut c = vec![
-                "firefox".to_string(),
-                "--no-remote".to_string(),
-                "--profile".to_string(),
-                profile.display().to_string(),
-            ];
-            c.extend(opts.cmd.iter().cloned());
-            c
         } else {
             opts.cmd.clone()
         };
         if env_flag_enabled("GHOST_SANDBOX_NO_LANDLOCK") {
             eprintln!("[sandbox] landlock DESLIGADO por env (só diagnóstico)");
-            if let Err(e) = exec(&cmd, &env) {
-                eprintln!("[sandbox] {e}");
-                unsafe { libc::_exit(127) };
+        } else {
+            match apply_landlock(Path::new(&home), &tmp.join("tmp"), &run_dir, opts.no_gui) {
+                Ok(abi) if abi > 0 => eprintln!("[sandbox] landlock ABI {abi} ativo"),
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("[sandbox] ERRO fatal no landlock (fail-closed): {e}");
+                    unsafe { libc::_exit(125) };
+                }
             }
         }
-        match apply_landlock(Path::new(&home), &tmp.join("tmp"), &run_dir, opts.no_gui) {
-            Ok(abi) if abi > 0 => eprintln!("[sandbox] landlock ABI {abi} ativo"),
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!("[sandbox] ERRO fatal no landlock (fail-closed): {e}");
-                unsafe { libc::_exit(125) };
+        if env_flag_enabled("GHOST_SANDBOX_NO_SECCOMP") {
+            eprintln!("[sandbox] seccomp-bpf DESLIGADO por env (só diagnóstico)");
+        } else {
+            match crate::seccomp::apply_sandbox_seccomp() {
+                Ok(n) if n > 0 => eprintln!("[sandbox] seccomp-bpf ativo ({n} syscalls bloqueadas)"),
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("[sandbox] ERRO fatal no seccomp-bpf (fail-closed): {e}");
+                    unsafe { libc::_exit(125) };
+                }
             }
         }
         if let Err(e) = exec(&cmd, &env) {
@@ -586,6 +678,78 @@ fn build_env(home: &str, tmp: &str, hostname: &str, run_dir: &Path, no_gui: bool
         env.push((k.to_string(), v));
     }
     env.iter().filter_map(|(k, v)| CString::new(format!("{k}={v}")).ok()).collect()
+}
+
+/// Constrói a linha de comando + perfil efêmero endurecido para Firefox, LibreWolf,
+/// Chromium ou Brave dentro do sandbox, com suporte opcional a uBlock Origin do sistema.
+fn build_browser_cmd(
+    bk: BrowserKind,
+    home: &Path,
+    ublock: bool,
+    extra_args: &[String],
+) -> Result<Vec<String>> {
+    let bin = bk
+        .resolve_bin()
+        .ok_or_else(|| GhostError::Config(format!("binário do navegador {:?} não encontrado", bk)))?;
+
+    if bk.is_gecko() {
+        let profile = home.join("ff-prof");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&profile)
+            .map_err(GhostError::Io)?;
+        std::fs::write(profile.join("user.js"), firefox_prefs()).map_err(GhostError::Io)?;
+        if ublock {
+            if let Some(src) = find_system_ublock_xpi() {
+                let ext_dir = profile.join("extensions");
+                let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&ext_dir);
+                if src.is_file() {
+                    let _ = std::fs::copy(&src, ext_dir.join("uBlock0@raymondhill.net.xpi"));
+                    eprintln!("[browser] uBlock Origin carregado no perfil efêmero");
+                }
+            }
+        }
+        let mut c = vec![
+            bin.to_string(),
+            "--no-remote".to_string(),
+            "--profile".to_string(),
+            profile.display().to_string(),
+        ];
+        c.extend(extra_args.iter().cloned());
+        Ok(c)
+    } else {
+        // Chromium / Brave: perfil efêmero + SOCKS5 remoto + bloqueio de DNS leak e WebRTC UDP
+        let profile = home.join("chr-prof");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&profile)
+            .map_err(GhostError::Io)?;
+        let mut c = vec![
+            bin.to_string(),
+            format!("--user-data-dir={}", profile.display()),
+            format!("--proxy-server=socks5://{SANDBOX_SOCKS}"),
+            "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_string(),
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
+            "--disable-sync".to_string(),
+            "--no-first-run".to_string(),
+            "--no-default-browser-check".to_string(),
+            "--disable-background-networking".to_string(),
+            "--disable-component-update".to_string(),
+            "--incognito".to_string(),
+        ];
+        if ublock {
+            if let Some(src) = find_system_ublock_xpi() {
+                if src.is_dir() {
+                    c.push(format!("--load-extension={}", src.display()));
+                    eprintln!("[browser] uBlock Origin carregado no perfil efêmero");
+                }
+            }
+        }
+        c.extend(extra_args.iter().cloned());
+        Ok(c)
+    }
 }
 
 /// Prefs do perfil efêmero do Firefox: proxy SOCKS5 do sandbox com DNS remoto
@@ -1175,7 +1339,7 @@ fn handle_socks5_conn(
     socks: &Path,
     tls_only: bool,
     iso_token: &str,
-    exit_proxy: Option<&crate::chain::Proxy>,
+    exit_pool: Option<&Arc<Mutex<crate::proxy::ExitPool>>>,
 ) -> std::io::Result<()> {
     let _ = client.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = client.set_write_timeout(Some(Duration::from_secs(15)));
@@ -1215,43 +1379,83 @@ fn handle_socks5_conn(
         ));
     }
 
-    let mut upstream = UnixStream::connect(socks)?;
-    let _ = upstream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = upstream.set_write_timeout(Some(Duration::from_secs(15)));
-    crate::proxy::tor_socks5_hello_isolated(&mut upstream, iso_token, &sub_key)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-
     let is_onion = is_onion_host(&host);
-    if cmd == 0x01 && !is_onion {
-        if let Some(proxy) = exit_proxy {
-            // Cadeia limpa: App → Tor (circuit isolado) → Proxy Limpo → Destino
-            if let Err(e) = crate::proxy::tor_socks5_connect(&mut upstream, &proxy.host, proxy.port)
-                .and_then(|_| crate::proxy::proxy_connect(proxy, &mut upstream, &host, port))
-            {
+    let mut upstream = if cmd == 0x01 && !is_onion {
+        if let Some(pool_arc) = exit_pool {
+            // Cadeia limpa com AUTO-FAILOVER: tenta até 3 proxies saudáveis do pool
+            let max_tries = pool_arc.lock().map(|p| p.len().min(3).max(1)).unwrap_or(1);
+            let mut connected: Option<UnixStream> = None;
+            let mut last_err = String::new();
+            for attempt in 0..max_tries {
+                let picked = pool_arc.lock().ok().and_then(|mut p| p.current());
+                let Some((idx, proxy)) = picked else { break };
+                let mut u = UnixStream::connect(socks)?;
+                let _ = u.set_read_timeout(Some(Duration::from_secs(20)));
+                let _ = u.set_write_timeout(Some(Duration::from_secs(12)));
+                let hop_key = if attempt == 0 {
+                    sub_key.clone()
+                } else {
+                    format!("{sub_key}-retry{attempt}")
+                };
+                if let Err(e) = crate::proxy::tor_socks5_hello_isolated(&mut u, iso_token, &hop_key)
+                    .and_then(|_| crate::proxy::tor_socks5_connect(&mut u, &proxy.host, proxy.port))
+                    .and_then(|_| crate::proxy::proxy_connect(&proxy, &mut u, &host, port))
+                {
+                    last_err = format!("{}:{} ({e})", proxy.host, proxy.port);
+                    if let Ok(mut p) = pool_arc.lock() {
+                        if let Some(next) = p.mark_failed(idx) {
+                            eprintln!(
+                                "[clean-exit] {}:{} falhou → failover para {}:{}",
+                                proxy.host, proxy.port, next.host, next.port
+                            );
+                        }
+                    }
+                    continue;
+                }
+                if let Ok(mut p) = pool_arc.lock() {
+                    p.mark_ok(idx);
+                }
+                connected = Some(u);
+                break;
+            }
+            let Some(u) = connected else {
                 let _ = client.write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::ConnectionRefused,
-                    format!("saída limpa ({}:{}) falhou p/ {host}:{port}: {e}", proxy.host, proxy.port),
+                    format!("saída limpa falhou p/ {host}:{port} após {max_tries} tentativa(s): {last_err}"),
                 ));
-            }
+            };
             client.write_all(&socks5_ok_reply())?;
+            u
         } else {
-            upstream.write_all(&req)?;
-            let rep = read_socks5_reply_bytes(&mut upstream)?;
+            let mut u = UnixStream::connect(socks)?;
+            let _ = u.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = u.set_write_timeout(Some(Duration::from_secs(15)));
+            crate::proxy::tor_socks5_hello_isolated(&mut u, iso_token, &sub_key)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            u.write_all(&req)?;
+            let rep = read_socks5_reply_bytes(&mut u)?;
             client.write_all(&rep)?;
             if rep[1] != 0x00 {
                 return Ok(());
             }
+            u
         }
     } else {
         // .onion ou RESOLVE (0xF0/0xF1): direto pelo Tor
-        upstream.write_all(&req)?;
-        let rep = read_socks5_reply_bytes(&mut upstream)?;
+        let mut u = UnixStream::connect(socks)?;
+        let _ = u.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = u.set_write_timeout(Some(Duration::from_secs(15)));
+        crate::proxy::tor_socks5_hello_isolated(&mut u, iso_token, &sub_key)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        u.write_all(&req)?;
+        let rep = read_socks5_reply_bytes(&mut u)?;
         client.write_all(&rep)?;
         if rep[1] != 0x00 {
             return Ok(());
         }
-    }
+        u
+    };
 
     // Em CONNECT para clearnet (não-.onion) com tls_only, exige TLS ClientHello real
     if tls_only && cmd == 0x01 && !is_onion {
@@ -1280,13 +1484,17 @@ fn relay(
     socks_sock: &Path,
     tls_only: bool,
     iso_token: &str,
-    exit_proxy: Option<crate::chain::Proxy>,
+    exit_proxies: Vec<crate::chain::Proxy>,
 ) {
     let socks = Arc::new(socks_sock.to_path_buf());
     let socks_tcp = socks.clone();
     let iso = Arc::new(iso_token.to_string());
     let iso_tcp = iso.clone();
-    let exit_proxy = Arc::new(exit_proxy);
+    let exit_pool: Option<Arc<Mutex<crate::proxy::ExitPool>>> = if exit_proxies.is_empty() {
+        None
+    } else {
+        Some(Arc::new(Mutex::new(crate::proxy::ExitPool::new(exit_proxies))))
+    };
 
     // deveres de init (PID 1 do pid ns): colher órfãos sem sair em ECHILD/EINTR
     thread::spawn(|| loop {
@@ -1316,7 +1524,7 @@ fn relay(
             let active = active_tcp.clone();
             let socks = socks_tcp.clone();
             let iso = iso_tcp.clone();
-            let ep = exit_proxy.clone();
+            let ep = exit_pool.clone();
             thread::spawn(move || {
                 struct Guard(Arc<AtomicUsize>);
                 impl Drop for Guard {
@@ -1330,7 +1538,7 @@ fn relay(
                     socks.as_path(),
                     tls_only,
                     iso.as_str(),
-                    ep.as_ref().as_ref(),
+                    ep.as_ref(),
                 ) {
                     if e.kind() != std::io::ErrorKind::UnexpectedEof {
                         eprintln!("[relay] {e}");
