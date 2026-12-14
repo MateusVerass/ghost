@@ -213,6 +213,10 @@ else
     run_root mkdir -p "$(dirname "$BIN_DST")"
     run_root rm -f "$BIN_DST"
     run_root install -m 0755 "$BIN_SRC" "$BIN_DST"
+    # Garante que `sudo ghost` funcione mesmo em distros onde secure_path não inclui /usr/local/bin
+    if [[ "$BIN_DST" == "/usr/local/bin/ghost" && -d /usr/bin ]]; then
+        run_root ln -sf /usr/local/bin/ghost /usr/bin/ghost
+    fi
 fi
 
 ok "ghost instalado: $("$BIN_DST" --version)"
