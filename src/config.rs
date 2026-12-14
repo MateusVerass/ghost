@@ -72,7 +72,7 @@ fn default_true() -> bool {
     true
 }
 fn default_mcd() -> u32 {
-    120
+    600
 }
 fn default_socks() -> u16 {
     SOCKS_PORT
@@ -99,7 +99,7 @@ impl Default for TorSection {
             dns_port: DNS_PORT,
             control_password: None,
             isolate_dest: true,
-            max_circuit_dirtiness: 120,
+            max_circuit_dirtiness: 600,
             exit_countries: Vec::new(),
             exclude_exit_countries: Vec::new(),
             exclude_nodes: Vec::new(),

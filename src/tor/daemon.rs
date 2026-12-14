@@ -852,7 +852,7 @@ mod tests {
         assert!(rc.contains("SocksPort unix:"));
         assert!(rc.contains("ControlPort unix:"));
         assert!(!rc.contains("DNSPort unix:"), "tor não suporta DNSPort unix");
-        assert!(rc.contains("MaxCircuitDirtiness 120"));
+        assert!(rc.contains("MaxCircuitDirtiness 600"));
         assert!(rc.contains("CircuitPadding 1"));
         assert!(rc.contains("AvoidDiskWrites 1"));
         assert!(rc.contains("DormantCanceledByStartup 1"));
