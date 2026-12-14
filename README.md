@@ -24,6 +24,7 @@ cd ghost
 ```
 
 Opções do instalador:
+- `./install.sh --vpn` — instala e **já ativa o `ghost` como VPN padrão da máquina inteira** no boot (IP anônimo imediato).
 - `./install.sh --check` — verifica dependências e suporte a namespaces do kernel.
 - `./install.sh --skip-deps` — compila e instala sem chamar `apt`/`pacman`/`dnf`.
 - `./install.sh --prefix ~/.local` — instala sem root em `~/.local/bin/ghost`.

@@ -3,6 +3,7 @@
 #
 # Uso:
 #   ./install.sh                    # instala dependências + compila + instala em /usr/local/bin
+#   ./install.sh --vpn              # instala E já ativa como VPN padrão da máquina toda no boot!
 #   ./install.sh --skip-deps        # só compila e instala (sem rodar apt/pacman/dnf)
 #   ./install.sh --prefix /dir      # instala em /dir/bin/ghost (útil p/ instalação sem root)
 #   ./install.sh --check            # apenas verifica dependências e requisitos do sistema
@@ -12,6 +13,7 @@ set -euo pipefail
 PREFIX="/usr/local"
 SKIP_DEPS=0
 CHECK_ONLY=0
+ENABLE_VPN=0
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
@@ -19,6 +21,7 @@ usage() {
 Uso: ./install.sh [opções]
 
 Opções:
+  --vpn            Instala e já ativa o ghost como VPN padrão da máquina inteira (+ boot)
   --prefix <dir>   Diretório de instalação (padrão: /usr/local → /usr/local/bin/ghost)
   --skip-deps      Não instala pacotes de sistema (tor, iptables, etc.)
   --check          Apenas verifica dependências e requisitos do kernel, sem instalar
@@ -28,6 +31,10 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --vpn)
+            ENABLE_VPN=1
+            shift
+            ;;
         --prefix)
             [[ $# -ge 2 ]] || { echo "erro: --prefix exige um caminho" >&2; exit 2; }
             PREFIX="$2"
@@ -200,17 +207,26 @@ fi
 info "Instalando em $BIN_DST..."
 if [[ -w "$(dirname "$BIN_DST")" ]] || { [[ ! -e "$(dirname "$BIN_DST")" ]] && mkdir -p "$(dirname "$BIN_DST")" 2>/dev/null; }; then
     mkdir -p "$(dirname "$BIN_DST")"
+    rm -f "$BIN_DST"
     install -m 0755 "$BIN_SRC" "$BIN_DST"
 else
     run_root mkdir -p "$(dirname "$BIN_DST")"
+    run_root rm -f "$BIN_DST"
     run_root install -m 0755 "$BIN_SRC" "$BIN_DST"
 fi
 
 ok "ghost instalado: $("$BIN_DST" --version)"
-echo
-echo "Próximos passos:"
-echo "  ghost on                              # sobe túnel Tor (modo usuário)"
-echo "  ghost run -- curl https://ifconfig.me # app isolado no sandbox fail-closed"
-echo "  ghost firefox                         # navegador anônimo efêmero"
-echo "  sudo ghost on --allow-lan             # máquina inteira pelo Tor + kill switch"
-echo "  sudo ghost doctor                     # auditoria OPSEC completa"
+
+if [[ "$ENABLE_VPN" -eq 1 ]]; then
+    info "Ativando ghost como VPN padrão da máquina inteira (boot automático + LAN liberada)..."
+    "$BIN_DST" dns set --block-ads --block-trackers --block-malware >/dev/null 2>&1 || true
+    run_root "$BIN_DST" service install --system --allow-lan
+    ok "ghost ativo como VPN padrão! Teste: curl -s https://check.torproject.org/api/ip"
+else
+    echo
+    echo "Próximos passos:"
+    echo "  sudo ghost on --allow-lan             # máquina inteira pelo Tor + kill switch (IP anônimo imediato)"
+    echo "  sudo ghost service install --system --allow-lan  # inicia sozinho em todo boot"
+    echo "  ghost browser firefox --clean-exit    # navegador anônimo efêmero (sem CAPTCHA)"
+    echo "  ghost panel                           # painel TUI ao vivo"
+fi
