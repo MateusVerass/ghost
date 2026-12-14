@@ -217,6 +217,7 @@ pub fn install(cfg: &crate::config::Config, system: bool, allow_lan: bool, chaff
             return Err(GhostError::Privilege("service install --system".into()));
         }
         let _ = crate::watchdog::stop();
+        cfg.sync_system_config(allow_lan)?;
         let dir = Path::new(SYS_UNIT_DIR);
         let bin = ghost_bin()?;
         let early_u = system_early_boot_unit(&bin);

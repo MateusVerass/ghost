@@ -20,6 +20,7 @@ pub const CONTROL_PORT: u16 = 9151;
 pub const TRANS_PORT: u16 = 9040;
 pub const DNS_PORT: u16 = 5400;
 pub const SYSTEM_CONTROL_PORT: u16 = 9051;
+pub const SYSTEM_CONFIG_PATH: &str = "/etc/ghost/config.toml";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -255,18 +256,55 @@ pub fn is_valid_country_code(code: &str) -> bool {
 }
 
 impl Config {
-    /// Lê `~/.config/ghost/config.toml` se existir; senão usa defaults.
+    /// Lê `~/.config/ghost/config.toml` (ou `/etc/ghost/config.toml` em serviços
+    /// systemd rodando como root sem `SUDO_USER`); senão usa defaults.
     pub fn load() -> Result<Self> {
-        let path = Self::path()?;
-        if !path.exists() {
+        let user_path = Self::path()?;
+        let path = if unsafe { libc::geteuid() == 0 }
+            && sudo_user().is_none()
+            && Path::new(SYSTEM_CONFIG_PATH).exists()
+        {
+            PathBuf::from(SYSTEM_CONFIG_PATH)
+        } else if user_path.exists() {
+            user_path
+        } else if Path::new(SYSTEM_CONFIG_PATH).exists() {
+            PathBuf::from(SYSTEM_CONFIG_PATH)
+        } else {
             return Ok(Self::defaults());
-        }
+        };
         let raw = fs::read_to_string(&path)
             .map_err(|e| GhostError::Config(format!("falha ao ler {}: {e}", path.display())))?;
         let cfg: Self =
             toml::from_str(&raw).map_err(|e| GhostError::Config(format!("toml inválido: {e}")))?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Grava uma cópia da config em `/etc/ghost/config.toml` para que os serviços
+    /// `systemd` (`ghost.service` e `ghost-watchdog.service`) herdem `allow_lan`,
+    /// `bridges`, `max_circuit_dirtiness` e `exit_countries` mesmo sem `SUDO_USER`.
+    pub fn sync_system_config(&self, allow_lan: bool) -> Result<()> {
+        let mut copy = self.clone();
+        if allow_lan {
+            copy.firewall.allow_lan = true;
+        }
+        copy.validate()?;
+        let dst = Path::new(SYSTEM_CONFIG_PATH);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(GhostError::Io)?;
+        }
+        let body = toml::to_string_pretty(&copy)
+            .map_err(|e| GhostError::Config(format!("serializar config: {e}")))?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dst)
+            .map_err(GhostError::Io)?;
+        f.write_all(body.as_bytes()).map_err(GhostError::Io)?;
+        Ok(())
     }
 
     pub fn defaults() -> Self {

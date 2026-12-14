@@ -280,6 +280,7 @@ pub fn killswitch_on(uid: u32, allow_lan: bool) -> Result<()> {
          -A {CHAIN_KS4} -o lo -j ACCEPT\n\
          -A {CHAIN_KS4} -m addrtype --dst-type LOCAL -j ACCEPT\n\
          -A {CHAIN_KS4} -m owner --uid-owner {uid} -j ACCEPT\n\
+         -A {CHAIN_KS4} -p udp --sport 68 --dport 67 -j ACCEPT\n\
          {bypass4}\
          -A {CHAIN_KS4} -p tcp --dport 53 -j REJECT --reject-with tcp-reset\n\
          -A {CHAIN_KS4} -d 10.0.0.0/8 -j {lan_target}\n\

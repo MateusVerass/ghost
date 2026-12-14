@@ -101,6 +101,7 @@ pub fn build_tor_script(
     s.push_str("    chain ks_output {\n");
     s.push_str("        type filter hook output priority 0; policy accept;\n");
     s.push_str("        oifname \"lo\" accept\n");
+    s.push_str("        udp sport 68 udp dport 67 accept\n");
     s.push_str(&format!("        meta skuid {tor_uid} accept\n"));
     if let Some(gid) = bypass_gid {
         s.push_str(&format!("        meta skgid {gid} accept\n"));
