@@ -219,6 +219,9 @@ ok "ghost instalado: $("$BIN_DST" --version)"
 
 if [[ "$ENABLE_VPN" -eq 1 ]]; then
     info "Ativando ghost como VPN padrão da máquina inteira (boot automático + LAN liberada)..."
+    # Encerra qualquer instância de usuário anterior para liberar as portas 9150/9040/5400
+    "$BIN_DST" service remove >/dev/null 2>&1 || true
+    "$BIN_DST" off >/dev/null 2>&1 || true
     "$BIN_DST" dns set --block-ads --block-trackers --block-malware >/dev/null 2>&1 || true
     run_root "$BIN_DST" service install --system --allow-lan
     ok "ghost ativo como VPN padrão! Teste: curl -s https://check.torproject.org/api/ip"
