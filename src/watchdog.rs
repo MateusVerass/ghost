@@ -111,7 +111,9 @@ fn pid_is_watchdog(pid: i32) -> bool {
         .and_then(|n| n.to_str())
         .map(|n| n.contains("ghost"))
         .unwrap_or(false);
-    is_ghost && args.iter().any(|a| *a == "watchdog")
+    // `ghost on` faz fork direto do watchdog em background sem exec, então o cmdline
+    // do processo filho continua sendo `ghost on` (além de `ghost watchdog`).
+    is_ghost && args.iter().any(|a| matches!(*a, "watchdog" | "on"))
 }
 
 pub fn is_running() -> bool {
