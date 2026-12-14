@@ -295,7 +295,8 @@ pub fn killswitch_on(uid: u32, allow_lan: bool) -> Result<()> {
          -A {CHAIN_KS6} -o lo -j ACCEPT\n\
          -A {CHAIN_KS6} -m owner --uid-owner {uid} -j ACCEPT\n\
          {bypass6}\
-         -A {CHAIN_KS6} -j DROP\n\
+         -A {CHAIN_KS6} -p tcp -j REJECT --reject-with tcp-reset\n\
+         -A {CHAIN_KS6} -j REJECT --reject-with icmp6-adm-prohibited\n\
          COMMIT\n"
     );
 
@@ -472,7 +473,8 @@ pub fn transparent_on(uid: u32, trans_port: u16, dns_port: u16) -> Result<()> {
          -A {CHAIN_T6} -o lo -j ACCEPT\n\
          -A {CHAIN_T6} -m owner --uid-owner {uid} -j ACCEPT\n\
          {bypass_t6}\
-         -A {CHAIN_T6} -j DROP\n\
+         -A {CHAIN_T6} -p tcp -j REJECT --reject-with tcp-reset\n\
+         -A {CHAIN_T6} -j REJECT --reject-with icmp6-adm-prohibited\n\
          COMMIT\n"
     );
 

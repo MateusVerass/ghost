@@ -158,6 +158,7 @@ fn system_main_unit(bin: &str, allow_lan: bool, chaff: bool, vpn_conf: Option<&s
          [Service]\n\
          Type=oneshot\n\
          RemainAfterExit=yes\n\
+         KillMode=process\n\
          ExecStart={qbin} on{lan}{chaff_flag}\n\
          ExecStop={qbin} off\n\n\
          [Install]\n\
