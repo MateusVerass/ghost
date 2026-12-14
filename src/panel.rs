@@ -23,7 +23,7 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Axis, Block, Borders, Chart, Clear, Dataset, Gauge, GraphType, List, ListItem, Padding, Paragraph, Wrap};
+use ratatui::widgets::{Axis, Block, Borders, Chart, Clear, Dataset, Gauge, GraphType, List, ListItem, Padding, Paragraph, Sparkline, Wrap};
 use ratatui::Terminal;
 
 use crate::config::Config;
@@ -201,7 +201,9 @@ struct Data {
     killswitch: bool,
     vpn_label: Option<String>,
     chaff_on: bool,
+    dns_rules: usize,
     fw_backend: String,
+    sparkline_mode: bool,
     nym_count: u32,
     profile: Option<Profile>,
     profile_gen: u64,
@@ -415,6 +417,7 @@ fn refresh_stats(cfg: &Config, d: &mut Data) {
         .filter(|st| std::path::Path::new(&format!("/sys/class/net/{}", st.iface)).exists())
         .map(|st| st.iface);
     d.chaff_on = cfg.chaff.enabled;
+    d.dns_rules = crate::dns_filter::DnsFilter::from_config(&cfg.dns).rule_count();
     d.fw_backend = crate::firewall::backend_label(cfg).to_string();
     d.bridges = if crate::bridges::enabled(cfg) {
         let lines = crate::bridges::effective_lines(cfg);
@@ -801,6 +804,13 @@ pub fn run(cfg: &Config, theme: Option<&str>, compact: bool) -> Result<()> {
                                 }
                             }
                         }
+                        KeyCode::Char('g') => {
+                            d.sparkline_mode = !d.sparkline_mode;
+                            d.log(format!(
+                                "gráfico: {}",
+                                if d.sparkline_mode { "barras sparkline (↓/↑)" } else { "curva Braille + área" }
+                            ));
+                        }
                         KeyCode::Char('c') => {
                             cfg.chaff.enabled = !cfg.chaff.enabled;
                             match cfg.save() {
@@ -898,6 +908,13 @@ fn header_lines(d: &Data) -> Vec<Line<'static>> {
     if d.chaff_on {
         line1.push(Span::raw(" "));
         line1.push(pill("DAITA", t.on_accent, t.accent));
+    }
+    if d.dns_rules > 0 {
+        line1.push(Span::raw(" "));
+        line1.push(Span::styled(
+            format!(" DNS:{} ", d.dns_rules),
+            Style::default().fg(t.on_accent).bg(t.ok).add_modifier(Modifier::BOLD),
+        ));
     }
     let up = d.elapsed().as_secs();
     let line2 = Line::from(vec![
@@ -1049,30 +1066,128 @@ fn draw_dns(f: &mut ratatui::Frame, area: Rect, d: &Data) {
     f.render_widget(Paragraph::new(dns_lines(d)).style(base(t)).wrap(Wrap { trim: true }), inner);
 }
 
+/// Estatísticas (pico e média) da janela de 60s para download e upload.
+fn window_stats(hist: &VecDeque<(f64, f64)>) -> (f64, f64, f64, f64) {
+    if hist.is_empty() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let mut dn_max = 0.0f64;
+    let mut up_max = 0.0f64;
+    let mut dn_sum = 0.0f64;
+    let mut up_sum = 0.0f64;
+    for &(dn, up) in hist {
+        if dn > dn_max { dn_max = dn; }
+        if up > up_max { up_max = up; }
+        dn_sum += dn;
+        up_sum += up;
+    }
+    let n = hist.len() as f64;
+    (dn_max, dn_sum / n, up_max, up_sum / n)
+}
+
+/// Gera pontos de preenchimento vertical suave em Braille sob a curva (efeito btop).
+fn braille_area_fill(pts: &[(f64, f64)], ymax: f64) -> Vec<(f64, f64)> {
+    let mut fill = Vec::with_capacity(pts.len() * 6);
+    if ymax <= 0.0 {
+        return fill;
+    }
+    let step = (ymax / 14.0).max(1.0);
+    for &(x, y) in pts {
+        if y <= 0.0 {
+            continue;
+        }
+        let mut cur = step * 0.5;
+        while cur < y {
+            fill.push((x, cur));
+            cur += step;
+        }
+    }
+    fill
+}
+
 fn draw_chart(f: &mut ratatui::Frame, area: Rect, d: &Data, title: Option<&str>, compact: bool) {
     let t = &d.theme;
-    let n = d.hist.len() as f64;
-    let x_lo = (d.tick as f64 - WINDOW as f64).max(0.0);
-    let x_hi = (d.tick as f64).max(WINDOW as f64);
-    let pts_down: Vec<(f64, f64)> = d.hist.iter().enumerate().map(|(i, (dn, _))| (x_hi - n + i as f64, *dn)).collect();
-    let pts_up: Vec<(f64, f64)> = d.hist.iter().enumerate().map(|(i, (_, up))| (x_hi - n + i as f64, *up)).collect();
-    let ymax = nice_max(d.rate_max());
-    let datasets = vec![
-        Dataset::default().name("↓ download").marker(Marker::Braille).graph_type(GraphType::Line).style(txt(t, t.ok)).data(&pts_down),
-        Dataset::default().name("↑ upload").marker(Marker::Braille).graph_type(GraphType::Line).style(txt(t, t.up)).data(&pts_up),
-    ];
-    let lab = |s: String| Span::styled(s, dim(t));
+    let (dn_peak, dn_avg, up_peak, up_avg) = window_stats(&d.hist);
+    let mode_tag = if d.sparkline_mode { "barras [G]" } else { "braille [G]" };
     let inner = frame(
         f,
         area,
         t,
         Line::from(vec![
             Span::styled(title.unwrap_or("TRÁFEGO").to_string(), Style::default().fg(t.dim).bg(t.bg).add_modifier(Modifier::BOLD)),
-            Span::styled(" ↓ download", txt(t, t.ok)),
-            Span::styled(" ↑ upload", txt(t, t.up)),
-            Span::styled(" · 60s", dim(t)),
+            Span::styled(" ↓ down", txt(t, t.ok)),
+            Span::styled(" ↑ up", txt(t, t.up)),
+            Span::styled(format!(" · {mode_tag}"), dim(t)),
         ]),
     );
+
+    if inner.height < 4 {
+        return;
+    }
+
+    // Linha de telemetria no topo do gráfico (pico + média)
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(3)])
+        .split(inner);
+
+    let telemetry = if compact {
+        Line::from(vec![
+            Span::styled("↓pico ", dim(t)),
+            Span::styled(fmt_rate(dn_peak), txt(t, t.ok)),
+            Span::styled("  ↑pico ", dim(t)),
+            Span::styled(fmt_rate(up_peak), txt(t, t.up)),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("↓ pico ", dim(t)),
+            Span::styled(fmt_rate(dn_peak), txt(t, t.ok).add_modifier(Modifier::BOLD)),
+            Span::styled(format!(" (méd {})", fmt_rate(dn_avg)), dim(t)),
+            Span::styled("   ↑ pico ", dim(t)),
+            Span::styled(fmt_rate(up_peak), txt(t, t.up).add_modifier(Modifier::BOLD)),
+            Span::styled(format!(" (méd {})", fmt_rate(up_avg)), dim(t)),
+        ])
+    };
+    f.render_widget(Paragraph::new(telemetry).style(base(t)), split[0]);
+
+    if d.sparkline_mode {
+        // Modo 2: Barras Sparkline empilhadas (Download em cima, Upload embaixo)
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(split[1]);
+        let dn_vals: Vec<u64> = d.hist.iter().map(|(dn, _)| (*dn).max(0.0) as u64).collect();
+        let up_vals: Vec<u64> = d.hist.iter().map(|(_, up)| (*up).max(0.0) as u64).collect();
+        let max_v = nice_max(d.rate_max()).max(1024.0) as u64;
+        let dn_bar = Sparkline::default()
+            .block(Block::default().title(Span::styled(" ↓ download ", txt(t, t.ok))).borders(Borders::TOP).border_style(Style::default().fg(t.border)))
+            .data(&dn_vals)
+            .max(max_v)
+            .style(txt(t, t.ok));
+        let up_bar = Sparkline::default()
+            .block(Block::default().title(Span::styled(" ↑ upload ", txt(t, t.up))).borders(Borders::TOP).border_style(Style::default().fg(t.border)))
+            .data(&up_vals)
+            .max(max_v)
+            .style(txt(t, t.up));
+        f.render_widget(dn_bar, rows[0]);
+        f.render_widget(up_bar, rows[1]);
+        return;
+    }
+
+    // Modo 1 (default): Curva Braille de alta resolução + preenchimento de área suave
+    let n = d.hist.len() as f64;
+    let x_lo = (d.tick as f64 - WINDOW as f64).max(0.0);
+    let x_hi = (d.tick as f64).max(WINDOW as f64);
+    let pts_down: Vec<(f64, f64)> = d.hist.iter().enumerate().map(|(i, (dn, _))| (x_hi - n + i as f64, *dn)).collect();
+    let pts_up: Vec<(f64, f64)> = d.hist.iter().enumerate().map(|(i, (_, up))| (x_hi - n + i as f64, *up)).collect();
+    let ymax = nice_max(d.rate_max());
+    let fill_down = braille_area_fill(&pts_down, ymax);
+    let datasets = vec![
+        Dataset::default().marker(Marker::Dot).graph_type(GraphType::Scatter).style(Style::default().fg(t.dim).bg(t.bg)).data(&fill_down),
+        Dataset::default().name("↓ download").marker(Marker::Braille).graph_type(GraphType::Line).style(txt(t, t.ok).add_modifier(Modifier::BOLD)).data(&pts_down),
+        Dataset::default().name("↑ upload").marker(Marker::Braille).graph_type(GraphType::Line).style(txt(t, t.up)).data(&pts_up),
+    ];
+    let lab = |s: String| Span::styled(s, dim(t));
     let chart = Chart::new(datasets)
         .style(base(t))
         .x_axis(Axis::default().style(dim(t)).bounds([x_lo, x_hi]).labels(if compact {
@@ -1080,8 +1195,12 @@ fn draw_chart(f: &mut ratatui::Frame, area: Rect, d: &Data, title: Option<&str>,
         } else {
             Line::from(vec![lab("-60s".into()), lab("-30s".into()), lab("agora".into())])
         }))
-        .y_axis(Axis::default().style(dim(t)).bounds([0.0, ymax]).labels(Line::from(vec![lab("0".into()), lab(fmt_rate_short(ymax / 2.0)), lab(fmt_rate_short(ymax))])));
-    f.render_widget(chart, inner);
+        .y_axis(Axis::default().style(dim(t)).bounds([0.0, ymax]).labels(Line::from(vec![
+            lab("0".into()),
+            lab(fmt_rate_short(ymax / 2.0)),
+            lab(fmt_rate_short(ymax)),
+        ])));
+    f.render_widget(chart, split[1]);
 }
 
 fn log_items(d: &Data, rows: usize) -> Vec<ListItem<'static>> {
@@ -1253,13 +1372,17 @@ fn draw_stats(f: &mut ratatui::Frame, area: Rect, d: &Data) {
 fn draw_footer(f: &mut ratatui::Frame, area: Rect, d: &Data) {
     let t = &d.theme;
     let spans = vec![
-        key(t, "N"), Span::styled("ova identidade  ", base(t)),
-        key(t, "L"), Span::styled("eak  ", base(t)),
-        key(t, "I"), Span::styled("Ps  ", base(t)),
-        key(t, "P"), Span::styled("ersona  ", base(t)),
-        key(t, "S"), Span::styled("tart/stop  ", base(t)),
-        key(t, "T"), Span::styled("ema  ", base(t)),
-        key(t, "?"), Span::styled("ajuda  ", base(t)),
+        key(t, "N"), Span::styled("ym ", base(t)),
+        key(t, "L"), Span::styled("eak ", base(t)),
+        key(t, "I"), Span::styled("Ps ", base(t)),
+        key(t, "G"), Span::styled("ráfico ", base(t)),
+        key(t, "C"), Span::styled("haff ", base(t)),
+        key(t, "B"), Span::styled("ridges ", base(t)),
+        key(t, "V"), Span::styled("PN ", base(t)),
+        key(t, "P"), Span::styled("ersona ", base(t)),
+        key(t, "S"), Span::styled("tart/stop ", base(t)),
+        key(t, "T"), Span::styled("ema ", base(t)),
+        key(t, "?"), Span::styled("ajuda ", base(t)),
         key(t, "Q"), Span::styled("sair", base(t)),
     ];
     f.render_widget(Paragraph::new(Line::from(spans)).style(base(t)), area);
@@ -1268,7 +1391,7 @@ fn draw_footer(f: &mut ratatui::Frame, area: Rect, d: &Data) {
 fn draw_help(f: &mut ratatui::Frame, d: &Data, area: Rect) {
     let t = &d.theme;
     let w = 68u16;
-    let h = 16u16;
+    let h = 20u16;
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     let popup = Rect { x, y, width: w.min(area.width), height: h.min(area.height) };
@@ -1276,6 +1399,10 @@ fn draw_help(f: &mut ratatui::Frame, d: &Data, area: Rect) {
         ("N", "nova identidade (NEWNYM) — troca o circuit/exit"),
         ("L", "leak test dos resolvedores DNS locais"),
         ("I", "reconsultar IP direto e IP de saída"),
+        ("G", "alternar modo do gráfico (Braille + área ↔ barras Sparkline)"),
+        ("C", "ligar / desligar ruído anti-IA (DAITA chaff)"),
+        ("B", "ligar / desligar bridges (obfs4 / Snowflake)"),
+        ("V", "consultar status da VPN WireGuard e interface TUN ghost0"),
         ("P", "trocar a persona monitorada (as que estão rodando)"),
         ("S", "subir / derrubar o tor desta persona"),
         ("T", "alternar tema (dark → light → matrix → contrast → retro)"),
