@@ -617,10 +617,36 @@ pub fn verify_transparent_connectivity() -> bool {
         return false;
     }
 
-    // 2) Testa TCP transparente (conecta em IP público 1.1.1.1:443 — o GHOST_NAT
-    //    intercepta com REDIRECT para 127.0.0.1:TransPort do Tor local, que aceita o SYN na hora!)
+    // 2) Testa HTTP/HTTPS transparente REAL fim-a-fim (SEM proxy explícito!):
+    //    prova que DNS (UDP 53 → DNSPort) + TCP 443 (→ TransPort → circuito Tor real)
+    //    estão realmente carregando páginas web, e não apenas aceitando SYN local!
+    let client = match reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(12))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    if let Ok(resp) = client.get("https://check.torproject.org/api/ip").send() {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.text() {
+                if body.contains("\"IsTor\":true") {
+                    return true;
+                }
+            }
+        }
+    }
+    // Fallback leve caso check.torproject.org esteja lento momentaneamente
     let target = SocketAddr::from(([1, 1, 1, 1], 443));
-    TcpStream::connect_timeout(&target, Duration::from_secs(5)).is_ok()
+    if TcpStream::connect_timeout(&target, Duration::from_secs(5)).is_err() {
+        return false;
+    }
+    client
+        .get("https://api.ipify.org")
+        .send()
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
 }
 
 /// Lockdown total de emergência (`sudo ghost panic`): bloqueia TODO tráfego

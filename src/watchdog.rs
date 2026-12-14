@@ -181,6 +181,15 @@ pub fn run(cfg: &Config, interval_secs: u64, keep_tor: bool, chaff: bool) -> Res
             }
         }
 
+        // Se o modo privilegiado de sistema (`sudo ghost on`) estiver ativo, o watchdog
+        // de usuário cede o controle para não brigar pelas portas 9150/9040/5400.
+        if !daemon::is_root()
+            && (Path::new("/run/ghost/tor.sock").exists() || Path::new("/run/ghost/armed").exists())
+        {
+            std::thread::sleep(interval);
+            continue;
+        }
+
         // tor: relança só quando faz sentido (armado ou --keep-tor)
         if !daemon::is_running(&profile) {
             if armed || keep_tor {
@@ -245,13 +254,23 @@ pub fn run(cfg: &Config, interval_secs: u64, keep_tor: bool, chaff: bool) -> Res
                     } else if consecutive_probe_failures >= 3 {
                         log("túnel sem resposta por 3 sondas — reiniciando Tor automaticamente...");
                         consecutive_probe_failures = 0;
-                        let _ = daemon::stop(cfg, &profile);
-                        match daemon::start(cfg, &profile) {
-                            Ok(h) => {
-                                spawned_tor = Some(h.child);
-                                log("Tor reiniciado e recuperado automaticamente ✓");
+                        // Se rodando sob systemd de usuário, delega o restart ao ghost-tor.service
+                        // para evitar duplicar instâncias e criar processos zumbis.
+                        if !daemon::is_root() && std::env::var_os("INVOCATION_ID").is_some() {
+                            let _ = daemon::stop(cfg, &profile);
+                            let _ = std::process::Command::new("systemctl")
+                                .args(["--user", "restart", "ghost-tor.service"])
+                                .status();
+                            log("solicitado restart ao ghost-tor.service ✓");
+                        } else {
+                            let _ = daemon::stop(cfg, &profile);
+                            match daemon::start(cfg, &profile) {
+                                Ok(h) => {
+                                    spawned_tor = Some(h.child);
+                                    log("Tor reiniciado e recuperado automaticamente ✓");
+                                }
+                                Err(e) => log(&format!("falha ao reiniciar Tor: {e}")),
                             }
-                            Err(e) => log(&format!("falha ao reiniciar Tor: {e}")),
                         }
                     }
                 }
