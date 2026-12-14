@@ -160,6 +160,7 @@ enum JobKind {
     Leak,
     TorAction,
     Nym,
+    TimeSync,
 }
 
 struct JobResult {
@@ -169,6 +170,8 @@ struct JobResult {
     exit_ip: Option<String>,
     is_tor: Option<bool>,
     direct_ip: Option<String>,
+    rtt_ms: Option<u64>,
+    clock_skew: Option<i64>,
     dns: Vec<(String, Option<String>)>,
     nym_ok: bool,
 }
@@ -180,12 +183,15 @@ struct Data {
     progress: u8,
     summary: String,
     circuits: usize,
+    circuit_path: String,
     mode_label: String,
     bridges: String,
     socks: String,
     // identidade
     direct_ip: Option<String>,
     exit_ip: Option<String>,
+    exit_country: Option<String>,
+    rtt_ms: Option<u64>,
     is_tor: bool,
     // dns
     dns: Vec<(String, Option<String>)>,
@@ -197,11 +203,15 @@ struct Data {
     rate_written: f64,
     hist: VecDeque<(f64, f64)>,
     tick: u64,
-    // estado
+    // estado / escudos
     killswitch: bool,
+    lockdown_on: bool,
     vpn_label: Option<String>,
     chaff_on: bool,
     dns_rules: usize,
+    dns_cats: String,
+    split_pids: usize,
+    clock_skew: Option<i64>,
     fw_backend: String,
     sparkline_mode: bool,
     nym_count: u32,
@@ -417,7 +427,17 @@ fn refresh_stats(cfg: &Config, d: &mut Data) {
         .filter(|st| std::path::Path::new(&format!("/sys/class/net/{}", st.iface)).exists())
         .map(|st| st.iface);
     d.chaff_on = cfg.chaff.enabled;
+    d.lockdown_on = cfg.firewall.lockdown_mode;
     d.dns_rules = crate::dns_filter::DnsFilter::from_config(&cfg.dns).rule_count();
+    let mut cats = Vec::new();
+    if cfg.dns.block_ads { cats.push("ads"); }
+    if cfg.dns.block_trackers { cats.push("trk"); }
+    if cfg.dns.block_malware { cats.push("mal"); }
+    if cfg.dns.block_adult { cats.push("adt"); }
+    if cfg.dns.block_gambling { cats.push("gmb"); }
+    if cfg.dns.block_social { cats.push("soc"); }
+    d.dns_cats = if cats.is_empty() { "off".into() } else { cats.join("/") };
+    d.split_pids = crate::bypass::cgroup_list_pids().len();
     d.fw_backend = crate::firewall::backend_label(cfg).to_string();
     d.bridges = if crate::bridges::enabled(cfg) {
         let lines = crate::bridges::effective_lines(cfg);
@@ -474,10 +494,19 @@ fn refresh_stats(cfg: &Config, d: &mut Data) {
         if let Some(i) = raw.find("SUMMARY=") {
             d.summary = raw[i + 8..].trim().trim_matches('"').to_string();
         }
-        d.circuits = map
-            .get("circuit-status")
-            .map(|v| v.lines().filter(|l| l.contains(" BUILT ")).count())
-            .unwrap_or(0);
+        let circ_raw = map.get("circuit-status").cloned().unwrap_or_default();
+        d.circuits = circ_raw.lines().filter(|l| l.contains(" BUILT ")).count();
+        d.circuit_path = parse_active_circuit_path(&circ_raw);
+        if let Some(ref ip) = d.exit_ip {
+            if d.exit_country.is_none() {
+                if let Ok(cc_code) = cc.get_info(&format!("ip-to-country/{ip}")) {
+                    let code = cc_code.trim().to_ascii_uppercase();
+                    if code.len() == 2 && code != "??" {
+                        d.exit_country = Some(code);
+                    }
+                }
+            }
+        }
         let tr: u64 = map.get("traffic/read").and_then(|v| v.trim().parse().ok()).unwrap_or(d.total_read);
         let tw: u64 = map.get("traffic/written").and_then(|v| v.trim().parse().ok()).unwrap_or(d.total_written);
         let now = Instant::now();
@@ -514,19 +543,73 @@ fn push_sample(d: &mut Data, down: f64, up: f64) {
     }
 }
 
+/// Extrai a rota `Guard → Middle → Exit` do primeiro circuito `BUILT` de 3 saltos.
+fn parse_active_circuit_path(raw: &str) -> String {
+    for line in raw.lines() {
+        if !line.contains(" BUILT ") || !line.contains("PURPOSE=GENERAL") {
+            continue;
+        }
+        // Formato: `<id> BUILT $FP~Guard,$FP~Middle,$FP~Exit BUILD_FLAGS=...`
+        let mut parts = line.split_whitespace();
+        let _id = parts.next();
+        let _st = parts.next();
+        if let Some(path) = parts.next() {
+            let hops: Vec<String> = path
+                .split(',')
+                .map(|h| {
+                    if let Some((_, nick)) = h.split_once('~') {
+                        nick.chars().take(10).collect()
+                    } else if let Some((_, nick)) = h.split_once('=') {
+                        nick.chars().take(10).collect()
+                    } else {
+                        h.trim_start_matches('$').chars().take(6).collect()
+                    }
+                })
+                .collect();
+            if hops.len() >= 3 {
+                return hops.join(" → ");
+            }
+        }
+    }
+    String::new()
+}
+
+fn spawn_timesync_job(tx: JobTx, cfg: &Config, gen: u64) {
+    let cfg = cfg.clone();
+    thread::spawn(move || {
+        if let Ok(rep) = crate::timesync::sync(&cfg, false) {
+            let _ = tx.send(JobResult {
+                kind: JobKind::TimeSync,
+                gen,
+                text: format!("relógio via Tor: {:+}s ({} fontes)", rep.skew_secs, rep.samples.len()),
+                exit_ip: None,
+                is_tor: None,
+                direct_ip: None,
+                rtt_ms: None,
+                clock_skew: Some(rep.skew_secs),
+                dns: vec![],
+                nym_ok: false,
+            });
+        }
+    });
+}
+
 fn spawn_ip_job(tx: JobTx, profile: &Profile, gen: u64) {
     let profile = profile.clone();
     thread::spawn(move || {
         let socks = profile.socks_sock();
+        let t0 = Instant::now();
         let exit = net::exit_ip_via_unix(&socks).ok().filter(|s| !s.is_empty());
+        let rtt_ms = exit.as_ref().map(|_| t0.elapsed().as_millis() as u64);
         let direct = net::direct_ip().ok();
         let is_tor = match (profile.socks_port, &exit) {
             (Some(p), Some(_)) => net::exit_ip_via_tor(&format!("socks5h://127.0.0.1:{p}")).map(|(_, t)| t).unwrap_or(false),
             _ => exit.is_some(),
         };
-        let text = match &exit {
-            Some(ip) => format!("exit {ip} · tor={is_tor}"),
-            None => "exit IP indisponível".to_string(),
+        let text = match (&exit, rtt_ms) {
+            (Some(ip), Some(ms)) => format!("exit {ip} · tor={is_tor} · {ms}ms"),
+            (Some(ip), None) => format!("exit {ip} · tor={is_tor}"),
+            _ => "exit IP indisponível".to_string(),
         };
         let _ = tx.send(JobResult {
             kind: JobKind::Ips,
@@ -535,6 +618,8 @@ fn spawn_ip_job(tx: JobTx, profile: &Profile, gen: u64) {
             exit_ip: exit,
             is_tor: Some(is_tor),
             direct_ip: direct,
+            rtt_ms,
+            clock_skew: None,
             dns: vec![],
             nym_ok: false,
         });
@@ -561,6 +646,8 @@ fn spawn_leak_job(tx: JobTx, gen: u64) {
             exit_ip: None,
             is_tor: None,
             direct_ip: None,
+            rtt_ms: None,
+            clock_skew: None,
             dns,
             nym_ok: false,
         });
@@ -588,6 +675,8 @@ fn spawn_newnym(tx: JobTx, cfg: &Config, profile: &Profile, gen: u64) {
             exit_ip: None,
             is_tor: None,
             direct_ip: None,
+            rtt_ms: None,
+            clock_skew: None,
             dns: vec![],
             nym_ok,
         });
@@ -616,6 +705,8 @@ fn spawn_tor_toggle(tx: JobTx, cfg: &Config, profile: &Profile, gen: u64) {
             exit_ip: None,
             is_tor: None,
             direct_ip: None,
+            rtt_ms: None,
+            clock_skew: None,
             dns: vec![],
             nym_ok: false,
         });
@@ -684,6 +775,7 @@ pub fn run(cfg: &Config, theme: Option<&str>, compact: bool) -> Result<()> {
     }
     d.leak_in_flight = true;
     spawn_leak_job(tx.clone(), d.profile_gen);
+    spawn_timesync_job(tx.clone(), cfg, d.profile_gen);
 
     let headless_err = loop {
         if d.last_refresh.map(|t| t.elapsed() >= Duration::from_millis(TICK_MS)).unwrap_or(true) {
@@ -695,7 +787,13 @@ pub fn run(cfg: &Config, theme: Option<&str>, compact: bool) -> Result<()> {
                 JobKind::Ips => {
                     d.ip_in_flight = false;
                     if job.gen == d.profile_gen {
+                        if d.exit_ip != job.exit_ip {
+                            d.exit_country = None;
+                        }
                         d.exit_ip = job.exit_ip;
+                        if let Some(ms) = job.rtt_ms {
+                            d.rtt_ms = Some(ms);
+                        }
                         if let Some(t) = job.is_tor {
                             d.is_tor = t;
                         }
@@ -703,6 +801,10 @@ pub fn run(cfg: &Config, theme: Option<&str>, compact: bool) -> Result<()> {
                         d.log(job.text);
                     }
                     d.busy.clear();
+                }
+                JobKind::TimeSync => {
+                    d.clock_skew = job.clock_skew;
+                    d.log(job.text);
                 }
                 JobKind::Leak => {
                     d.leak_in_flight = false;
@@ -981,10 +1083,15 @@ fn draw_tunnel(f: &mut ratatui::Frame, area: Rect, d: &Data, with_bridges: bool)
             .style(base(t)),
             inner[2],
         );
-        f.render_widget(
-            Paragraph::new(Line::from(vec![Span::styled("socks    ", dim(t)), Span::styled(d.socks.clone(), txt(t, t.text))])).style(base(t)),
-            inner[3],
-        );
+        let route_line = if !d.circuit_path.is_empty() {
+            Line::from(vec![
+                Span::styled("rota     ", dim(t)),
+                Span::styled(d.circuit_path.clone(), txt(t, t.accent)),
+            ])
+        } else {
+            Line::from(vec![Span::styled("socks    ", dim(t)), Span::styled(d.socks.clone(), txt(t, t.text))])
+        };
+        f.render_widget(Paragraph::new(route_line).style(base(t)), inner[3]);
     } else {
         f.render_widget(
             Paragraph::new(Line::from(vec![
@@ -1010,12 +1117,19 @@ fn draw_identity(f: &mut ratatui::Frame, area: Rect, d: &Data, tall: bool) {
         .style(base(t)),
         inner[0],
     );
+    let mut exit_spans = vec![
+        Span::styled("IP de saída ", dim(t)),
+        Span::styled(d.exit_ip.clone().unwrap_or_else(|| "—".into()), txt(t, t.accent).add_modifier(Modifier::BOLD)),
+    ];
+    if let Some(ref cc) = d.exit_country {
+        exit_spans.push(Span::styled(format!(" [{cc}]"), txt(t, t.purple).add_modifier(Modifier::BOLD)));
+    }
+    if let Some(ms) = d.rtt_ms {
+        let rtt_col = if ms < 800 { t.ok } else if ms < 2000 { t.warn } else { t.err };
+        exit_spans.push(Span::styled(format!(" {ms}ms"), txt(t, rtt_col)));
+    }
     f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("IP de saída ", dim(t)),
-            Span::styled(d.exit_ip.clone().unwrap_or_else(|| "—".into()), txt(t, t.accent).add_modifier(Modifier::BOLD)),
-        ]))
-        .style(base(t)),
+        Paragraph::new(Line::from(exit_spans)).style(base(t)),
         inner[1],
     );
     let (verdict, style) = verdict(d);
@@ -1241,6 +1355,43 @@ fn persona_lines(d: &Data) -> Vec<Line<'static>> {
     lines
 }
 
+/// Bloco compacto de escudos OPSEC ativos (DNS Blocker, DAITA, Lockdown, Split-Tunnel e Relógio).
+fn draw_shields(f: &mut ratatui::Frame, area: Rect, d: &Data) {
+    let t = &d.theme;
+    let inner = frame(f, area, t, Line::from(titled(t, "ESCUDOS")));
+    let clock_span = match d.clock_skew {
+        Some(sk) if sk.abs() <= 15 => Span::styled(format!("{sk:+}s ✓"), txt(t, t.ok)),
+        Some(sk) => Span::styled(format!("{sk:+}s ⚠"), txt(t, t.warn)),
+        None => Span::styled("…", dim(t)),
+    };
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("DNS-BLK  ", dim(t)),
+            Span::styled(
+                if d.dns_rules > 0 { format!("{} ({})", d.dns_cats, d.dns_rules) } else { "off".into() },
+                txt(t, if d.dns_rules > 0 { t.ok } else { t.dim }),
+            ),
+            Span::styled("  · DAITA ", dim(t)),
+            Span::styled(if d.chaff_on { "ON" } else { "off" }, txt(t, if d.chaff_on { t.accent } else { t.dim })),
+        ]),
+        Line::from(vec![
+            Span::styled("Lockdown ", dim(t)),
+            Span::styled(if d.lockdown_on { "ON" } else { "off" }, txt(t, if d.lockdown_on { t.warn } else { t.dim })),
+            Span::styled("  · Split ", dim(t)),
+            Span::styled(
+                format!("{} PIDs", d.split_pids),
+                txt(t, if d.split_pids > 0 { t.warn } else { t.dim }),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Relógio  ", dim(t)),
+            clock_span,
+            Span::styled(format!("  · fw {}", d.fw_backend), dim(t)),
+        ]),
+    ];
+    f.render_widget(Paragraph::new(lines).style(base(t)), inner);
+}
+
 fn draw_full(f: &mut ratatui::Frame, d: &Data, area: Rect) {
     let t = &d.theme;
     let root = Layout::default()
@@ -1263,12 +1414,16 @@ fn draw_full(f: &mut ratatui::Frame, d: &Data, area: Rect) {
 
     draw_chart(f, cols[1], d, None, false);
 
-    let right = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(6), Constraint::Length(6)]).split(cols[2]);
+    let right = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(6), Constraint::Length(5), Constraint::Length(6)])
+        .split(cols[2]);
     let log_title = if d.busy.is_empty() { "LOG".to_string() } else { format!("LOG · {}", d.busy) };
     let log_inner = frame(f, right[0], t, Line::from(Span::styled(log_title, Style::default().fg(t.dim).bg(t.bg).add_modifier(Modifier::BOLD))));
     f.render_widget(List::new(log_items(d, log_inner.height as usize)).style(base(t)), log_inner);
+    draw_shields(f, right[1], d);
     {
-        let inner = frame(f, right[1], t, Line::from(titled(t, "PERSONAS")));
+        let inner = frame(f, right[2], t, Line::from(titled(t, "PERSONAS")));
         let mut lines = persona_lines(d);
         lines.truncate(inner.height.max(1) as usize);
         f.render_widget(Paragraph::new(lines).style(base(t)), inner);
