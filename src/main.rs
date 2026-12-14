@@ -190,6 +190,35 @@ fn run(cmd: &Command, cfg: &mut Config) -> Result<()> {
         Command::Stop { all } => cmd_stop(cfg, *all),
         Command::Status => cmd_status(cfg),
         Command::Nym { count, interval, show_ip } => cmd_nym(cfg, *count, *interval, *show_ip),
+        Command::Country { code } => {
+            let clean = code.trim().to_ascii_lowercase();
+            let target: Option<&str> = if matches!(clean.as_str(), "auto" | "any" | "all" | "none") {
+                cfg.tor.exit_countries.clear();
+                None
+            } else {
+                if !config::is_valid_country_code(&clean) {
+                    return Err(error::GhostError::Config(format!(
+                        "código de país inválido: '{code}' (use ISO-2 como nl, ch, de, se, us, br ou 'auto')"
+                    )));
+                }
+                cfg.tor.exit_countries = vec![clean.clone()];
+                Some(clean.as_str())
+            };
+            cfg.save()?;
+            if let Ok(mut cc) = connect_control(cfg) {
+                cc.set_exit_country(target)?;
+                println!(
+                    "[+] país de saída atualizado ao vivo: {} (novo circuito aplicado ✓)",
+                    target.map(|c| c.to_ascii_uppercase()).unwrap_or_else(|| "AUTO".into())
+                );
+            } else {
+                println!(
+                    "[+] país salvo em config.toml: {} (para aplicar ao Tor de sistema ao vivo, rode com sudo)",
+                    target.map(|c| c.to_ascii_uppercase()).unwrap_or_else(|| "AUTO".into())
+                );
+            }
+            Ok(())
+        }
         Command::Ip => cmd_ip(cfg),
         Command::Leak { dns, ip } => cmd_leak(cfg, *dns, *ip),
         Command::Chain { entries, mode, tor_first, chain_len, out } => {

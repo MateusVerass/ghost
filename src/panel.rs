@@ -654,6 +654,51 @@ fn spawn_leak_job(tx: JobTx, gen: u64) {
     });
 }
 
+const COUNTRY_CYCLE: &[Option<&str>] = &[
+    None,
+    Some("nl"),
+    Some("ch"),
+    Some("de"),
+    Some("se"),
+    Some("is"),
+    Some("us"),
+    Some("gb"),
+    Some("jp"),
+    Some("br"),
+];
+
+fn spawn_country_switch(tx: JobTx, cfg: &Config, profile: &Profile, country: Option<String>, gen: u64) {
+    let cfg = cfg.clone();
+    let profile = profile.clone();
+    thread::spawn(move || {
+        let label = country
+            .as_deref()
+            .map(|c| c.to_ascii_uppercase())
+            .unwrap_or_else(|| "AUTO".into());
+        let res = (|| -> Result<()> {
+            let mut cc = daemon::connect_control(&cfg, &profile)?;
+            cc.set_exit_country(country.as_deref())?;
+            Ok(())
+        })();
+        let (nym_ok, text) = match res {
+            Ok(()) => (true, format!("país de saída → {label} (novo circuito ✓)")),
+            Err(e) => (false, format!("país {label} salvo (controle: {e})")),
+        };
+        let _ = tx.send(JobResult {
+            kind: JobKind::Nym,
+            gen,
+            text,
+            exit_ip: None,
+            is_tor: None,
+            direct_ip: None,
+            rtt_ms: None,
+            clock_skew: None,
+            dns: vec![],
+            nym_ok,
+        });
+    });
+}
+
 fn spawn_newnym(tx: JobTx, cfg: &Config, profile: &Profile, gen: u64) {
     let cfg = cfg.clone();
     let profile = profile.clone();
@@ -873,6 +918,27 @@ pub fn run(cfg: &Config, theme: Option<&str>, compact: bool) -> Result<()> {
                             if let Some(p) = d.profile.clone() {
                                 d.busy = "NEWNYM...".into();
                                 spawn_newnym(tx.clone(), cfg, &p, d.profile_gen);
+                            }
+                        }
+                        KeyCode::Char('e') => {
+                            let cur = cfg.tor.exit_countries.first().map(|s| s.to_ascii_lowercase());
+                            let idx = COUNTRY_CYCLE
+                                .iter()
+                                .position(|c| c.map(|s| s.to_string()) == cur)
+                                .unwrap_or(0);
+                            let next = COUNTRY_CYCLE[(idx + 1) % COUNTRY_CYCLE.len()];
+                            match next {
+                                Some(cc) => cfg.tor.exit_countries = vec![cc.to_string()],
+                                None => cfg.tor.exit_countries.clear(),
+                            }
+                            let _ = cfg.save();
+                            let label = next.map(|c| c.to_ascii_uppercase()).unwrap_or_else(|| "AUTO".into());
+                            d.exit_country = next.map(|c| c.to_ascii_uppercase());
+                            if let Some(p) = d.profile.clone() {
+                                d.busy = format!("país {label}...");
+                                spawn_country_switch(tx.clone(), cfg, &p, next.map(String::from), d.profile_gen);
+                            } else {
+                                d.log(format!("país de saída: {label} (salvo em config.toml)"));
                             }
                         }
                         KeyCode::Char('p') => cycle_profile(cfg, &mut d),
@@ -1528,6 +1594,7 @@ fn draw_footer(f: &mut ratatui::Frame, area: Rect, d: &Data) {
     let t = &d.theme;
     let spans = vec![
         key(t, "N"), Span::styled("ym ", base(t)),
+        key(t, "E"), Span::styled("xit-país ", base(t)),
         key(t, "L"), Span::styled("eak ", base(t)),
         key(t, "I"), Span::styled("Ps ", base(t)),
         key(t, "G"), Span::styled("ráfico ", base(t)),
@@ -1546,12 +1613,13 @@ fn draw_footer(f: &mut ratatui::Frame, area: Rect, d: &Data) {
 fn draw_help(f: &mut ratatui::Frame, d: &Data, area: Rect) {
     let t = &d.theme;
     let w = 68u16;
-    let h = 20u16;
+    let h = 21u16;
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     let popup = Rect { x, y, width: w.min(area.width), height: h.min(area.height) };
     let rows = vec![
         ("N", "nova identidade (NEWNYM) — troca o circuit/exit"),
+        ("E", "trocar país de saída ao vivo (AUTO → NL → CH → DE → SE → IS → US → GB → JP → BR)"),
         ("L", "leak test dos resolvedores DNS locais"),
         ("I", "reconsultar IP direto e IP de saída"),
         ("G", "alternar modo do gráfico (Braille + área ↔ barras Sparkline)"),

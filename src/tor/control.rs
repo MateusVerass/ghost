@@ -276,6 +276,27 @@ impl ControlClient {
         Ok(self.get_info("version")?.trim().to_string())
     }
 
+    /// Troca o país de saída (ExitNodes) ao vivo via ControlPort sem reiniciar o Tor.
+    /// `None` volta ao modo automático (`RESETCONF ExitNodes StrictNodes`).
+    pub fn set_exit_country(&mut self, country: Option<&str>) -> Result<()> {
+        match country {
+            Some(cc) => {
+                let cc = cc.trim().to_ascii_lowercase();
+                if !crate::config::is_valid_country_code(&cc) {
+                    return Err(GhostError::Config(format!(
+                        "código de país inválido: '{cc}' (use ISO-2, ex.: nl, ch, de, us)"
+                    )));
+                }
+                self.command_ok(&format!("SETCONF ExitNodes={{{cc}}} StrictNodes=1"))?;
+            }
+            None => {
+                self.command_ok("RESETCONF ExitNodes StrictNodes")?;
+            }
+        }
+        self.signal("NEWNYM")?;
+        self.signal("CLEARDNSCACHE")?;
+        Ok(())
+    }
 }
 
 /// Lê o cookie de autenticação (limitado a 33 bytes p/ evitar OOM) e devolve em hex.

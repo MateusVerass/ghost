@@ -73,6 +73,11 @@ pub enum Command {
         #[arg(long)]
         show_ip: bool,
     },
+    /// Troca o país do Exit Node ao vivo (ex.: `ghost country nl`, `ch`, `de`, `us` ou `auto`)
+    Country {
+        /// Código ISO-2 do país (nl, ch, de, se, is, us, gb, jp, br) ou `auto` para automático
+        code: String,
+    },
     /// Mostra IP direto e IP de saída do tor (com verificação IsTor)
     Ip,
     /// Auditoria de vazamento: DNS local + consistência de IP
