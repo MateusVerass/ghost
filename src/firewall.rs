@@ -267,6 +267,17 @@ pub fn killswitch_on(uid: u32, allow_lan: bool) -> Result<()> {
     require_root("killswitch on")?;
     let lan_target = if allow_lan { "ACCEPT" } else { "REJECT" };
     let bypass_gid = crate::bypass::ensure_bypass_group().ok();
+    let cg_ok = crate::bypass::ensure_cgroup_dir_silent();
+    let cg_ks4 = if cg_ok {
+        format!("-A {CHAIN_KS4} -m cgroup --path /ghost-bypass -j ACCEPT\n")
+    } else {
+        String::new()
+    };
+    let cg_ks6 = if cg_ok {
+        format!("-A {CHAIN_KS6} -m cgroup --path /ghost-bypass -j ACCEPT\n")
+    } else {
+        String::new()
+    };
     let bypass4 = bypass_gid
         .map(|g| format!("-A {CHAIN_KS4} -m owner --gid-owner {g} -j ACCEPT\n"))
         .unwrap_or_default();
@@ -282,6 +293,7 @@ pub fn killswitch_on(uid: u32, allow_lan: bool) -> Result<()> {
          -A {CHAIN_KS4} -m owner --uid-owner {uid} -j ACCEPT\n\
          -A {CHAIN_KS4} -p udp --sport 68 --dport 67 -j ACCEPT\n\
          {bypass4}\
+         {cg_ks4}\
          -A {CHAIN_KS4} -p tcp --dport 53 -j REJECT --reject-with tcp-reset\n\
          -A {CHAIN_KS4} -d 10.0.0.0/8 -j {lan_target}\n\
          -A {CHAIN_KS4} -d 172.16.0.0/12 -j {lan_target}\n\
@@ -296,6 +308,7 @@ pub fn killswitch_on(uid: u32, allow_lan: bool) -> Result<()> {
          -A {CHAIN_KS6} -o lo -j ACCEPT\n\
          -A {CHAIN_KS6} -m owner --uid-owner {uid} -j ACCEPT\n\
          {bypass6}\
+         {cg_ks6}\
          -A {CHAIN_KS6} -p tcp -j REJECT --reject-with tcp-reset\n\
          -A {CHAIN_KS6} -j REJECT --reject-with icmp6-adm-prohibited\n\
          COMMIT\n"
@@ -410,6 +423,22 @@ pub fn transparent_on(uid: u32, trans_port: u16, dns_port: u16) -> Result<()> {
         ));
     }
     let bypass_gid = crate::bypass::ensure_bypass_group().ok();
+    let cg_ok = crate::bypass::ensure_cgroup_dir_silent();
+    let cg_nat = if cg_ok {
+        format!("-A {CHAIN_NAT} -m cgroup --path /ghost-bypass -j RETURN\n")
+    } else {
+        String::new()
+    };
+    let cg_t4 = if cg_ok {
+        format!("-A {CHAIN_T4} -m cgroup --path /ghost-bypass -j ACCEPT\n")
+    } else {
+        String::new()
+    };
+    let cg_t6 = if cg_ok {
+        format!("-A {CHAIN_T6} -m cgroup --path /ghost-bypass -j ACCEPT\n")
+    } else {
+        String::new()
+    };
     let bypass_nat = bypass_gid
         .map(|g| format!("-A {CHAIN_NAT} -m owner --gid-owner {g} -j RETURN\n"))
         .unwrap_or_default();
@@ -421,7 +450,7 @@ pub fn transparent_on(uid: u32, trans_port: u16, dns_port: u16) -> Result<()> {
         .unwrap_or_default();
 
     // Ordem crítica em GHOST_NAT:
-    // 1) Tor (uid) e processos autorizados (`ghost-bypass` gid) saem direto;
+    // 1) Tor (uid) e processos autorizados (`ghost-bypass` gid/cgroup) saem direto;
     // 2) Pacotes que já miram `127.0.0.1:{dns_port,trans_port}` não entram em loop;
     // 3) Faixa virtual `.onion` (`127.192.0.0/10`) vai ao TransPort ANTES de `-o lo`/`127.0.0.0/8`;
     // 4) TODO DNS UDP/53 vai ao DNSPort ANTES dos RETURNs de LAN/CGNAT/loopback
@@ -435,6 +464,7 @@ pub fn transparent_on(uid: u32, trans_port: u16, dns_port: u16) -> Result<()> {
          -F {CHAIN_NAT}\n\
          -A {CHAIN_NAT} -m owner --uid-owner {uid} -j RETURN\n\
          {bypass_nat}\
+         {cg_nat}\
          -A {CHAIN_NAT} -d 127.0.0.1/32 -p udp --dport {dns_port} -j RETURN\n\
          -A {CHAIN_NAT} -d 127.0.0.1/32 -p tcp --dport {trans_port} -j RETURN\n\
          -A {CHAIN_NAT} -d 127.192.0.0/10 -p tcp -j REDIRECT --to-ports {trans_port}\n\
@@ -461,6 +491,7 @@ pub fn transparent_on(uid: u32, trans_port: u16, dns_port: u16) -> Result<()> {
          -A {CHAIN_T4} -m addrtype --dst-type LOCAL -j ACCEPT\n\
          -A {CHAIN_T4} -m owner --uid-owner {uid} -j ACCEPT\n\
          {bypass_t4}\
+         {cg_t4}\
          -A {CHAIN_T4} -p tcp --dport 53 -j REJECT --reject-with tcp-reset\n\
          -A {CHAIN_T4} -p tcp -j ACCEPT\n\
          -A {CHAIN_T4} -j REJECT --reject-with icmp-admin-prohibited\n\
@@ -474,6 +505,7 @@ pub fn transparent_on(uid: u32, trans_port: u16, dns_port: u16) -> Result<()> {
          -A {CHAIN_T6} -o lo -j ACCEPT\n\
          -A {CHAIN_T6} -m owner --uid-owner {uid} -j ACCEPT\n\
          {bypass_t6}\
+         {cg_t6}\
          -A {CHAIN_T6} -p tcp -j REJECT --reject-with tcp-reset\n\
          -A {CHAIN_T6} -j REJECT --reject-with icmp6-adm-prohibited\n\
          COMMIT\n"

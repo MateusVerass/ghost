@@ -165,6 +165,15 @@ pub fn run(cfg: &Config, interval_secs: u64, keep_tor: bool, chaff: bool) -> Res
 
         let armed = is_armed();
 
+        // Auto-split-tunnel persistente: mantém apps de `firewall.bypass_apps`
+        // (ex.: opencode, agy) no cgroup v2 `ghost-bypass` automaticamente!
+        if daemon::is_root() && !cfg.firewall.bypass_apps.is_empty() {
+            let n = crate::bypass::sync_bypass_apps(&cfg.firewall.bypass_apps);
+            if n > 0 {
+                log(&format!("auto-bypass: {n} processo(s) movido(s) p/ cgroup ghost-bypass"));
+            }
+        }
+
         if armed {
             let st = firewall::state();
             if daemon::is_root() {

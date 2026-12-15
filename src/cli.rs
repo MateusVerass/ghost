@@ -499,10 +499,14 @@ pub enum SplitTunnelAction {
     Add { pid: u32 },
     /// Devolve um processo excluído (PID) para dentro do túnel (requer sudo)
     Remove { pid: u32 },
-    /// Lista PIDs atualmente excluídos via cgroup v2
+    /// Lista PIDs atualmente excluídos via cgroup v2 e apps persistentes em config.toml
     List,
     /// Remove todos os processos do split-tunnel (requer sudo)
     Clear,
+    /// Adiciona um nome de app (ex.: `opencode`, `agy`) à lista persistente de auto-bypass do watchdog
+    AppAdd { name: String },
+    /// Remove um nome de app da lista persistente de auto-bypass
+    AppRemove { name: String },
 }
 
 #[derive(Subcommand)]

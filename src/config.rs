@@ -155,6 +155,10 @@ pub struct FirewallSection {
     /// Lockdown persistente (estilo Mullvad): mantém rede bloqueada mesmo se o túnel cair ou reiniciar.
     #[serde(default)]
     pub lockdown_mode: bool,
+    /// Nomes de processos (ex.: ["opencode", "agy"]) mantidos automaticamente no split-tunnel
+    /// (`cgroup v2 ghost-bypass`) pelo watchdog para evitar HTTP 403 em APIs que bloqueiam Tor.
+    #[serde(default)]
+    pub bypass_apps: Vec<String>,
 }
 
 fn default_fw_backend() -> String {
@@ -167,6 +171,7 @@ impl Default for FirewallSection {
             allow_lan: false,
             backend: default_fw_backend(),
             lockdown_mode: false,
+            bypass_apps: Vec::new(),
         }
     }
 }

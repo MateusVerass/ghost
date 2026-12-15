@@ -209,3 +209,70 @@ pub fn cgroup_clear() -> Result<()> {
     println!("[+] split-tunnel limpo ({} processo(s) restaurado(s) para o túnel)", pids.len());
     Ok(())
 }
+
+/// Garante que o diretório cgroup v2 `/sys/fs/cgroup/ghost-bypass` exista (quando root)
+/// para que regras `iptables -m cgroup --path /ghost-bypass` e `nftables` funcionem.
+pub fn ensure_cgroup_dir_silent() -> bool {
+    if !daemon::is_root() || !cgroup_v2_available() {
+        return false;
+    }
+    let dir = cgroup_dir();
+    if !dir.exists() {
+        let _ = std::fs::create_dir(&dir);
+    }
+    dir.exists()
+}
+
+/// Sincroniza automaticamente todos os processos em execução cujos nomes/binários
+/// batem com `apps` (ex.: `["opencode", "agy"]`) para dentro do cgroup `ghost-bypass`.
+/// Chamado periodicamente pelo `ghost-watchdog.service` (root) para que apps
+/// whitelisted nunca precisem ser adicionados manualmente após reiniciar.
+pub fn sync_bypass_apps(apps: &[String]) -> usize {
+    if apps.is_empty() || !ensure_cgroup_dir_silent() {
+        return 0;
+    }
+    let needles: Vec<String> = apps
+        .iter()
+        .map(|a| a.trim().to_ascii_lowercase())
+        .filter(|a| !a.is_empty())
+        .collect();
+    if needles.is_empty() {
+        return 0;
+    }
+    let existing: std::collections::HashSet<u32> = cgroup_list_pids().into_iter().collect();
+    let procs_file = cgroup_dir().join("cgroup.procs");
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return 0;
+    };
+    let mut added = 0usize;
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        let Some(pid) = fname.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid <= 1 || existing.contains(&pid) {
+            continue;
+        }
+        let comm = std::fs::read_to_string(entry.path().join("comm"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let cmd0 = std::fs::read(entry.path().join("cmdline"))
+            .ok()
+            .and_then(|b| b.split(|&x| x == 0).next().map(|s| String::from_utf8_lossy(s).to_ascii_lowercase()))
+            .unwrap_or_default();
+        let cmd_base = Path::new(&cmd0)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let matched = needles.iter().any(|n| {
+            comm == *n || cmd_base == *n || comm.starts_with(n) || cmd_base.starts_with(n)
+        });
+        if matched && std::fs::write(&procs_file, format!("{pid}\n")).is_ok() {
+            added += 1;
+        }
+    }
+    added
+}

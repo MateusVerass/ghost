@@ -328,16 +328,49 @@ fn run(cmd: &Command, cfg: &mut Config) -> Result<()> {
             cli::SplitTunnelAction::List => {
                 let pids = bypass::cgroup_list_pids();
                 if pids.is_empty() {
-                    println!("split-tunnel (cgroup v2): nenhum PID excluído");
+                    println!("split-tunnel (cgroup v2): nenhum PID excluído agora");
                 } else {
                     println!("split-tunnel (cgroup v2 '{}' — {} PIDs):", bypass::CGROUP_BYPASS_NAME, pids.len());
                     for p in pids {
                         println!("  {p}");
                     }
                 }
+                if !cfg.firewall.bypass_apps.is_empty() {
+                    println!("auto-bypass persistente (config): {}", cfg.firewall.bypass_apps.join(", "));
+                }
                 Ok(())
             }
             cli::SplitTunnelAction::Clear => bypass::cgroup_clear(),
+            cli::SplitTunnelAction::AppAdd { name } => {
+                let clean = name.trim().to_ascii_lowercase();
+                if clean.is_empty() || clean.contains(char::is_whitespace) {
+                    return Err(error::GhostError::Config("nome de app inválido".into()));
+                }
+                if !cfg.firewall.bypass_apps.iter().any(|a| a.eq_ignore_ascii_case(&clean)) {
+                    cfg.firewall.bypass_apps.push(clean.clone());
+                    cfg.save()?;
+                    if daemon::is_root() {
+                        let _ = cfg.sync_system_config(cfg.firewall.allow_lan);
+                        let n = bypass::sync_bypass_apps(&cfg.firewall.bypass_apps);
+                        println!("[+] '{clean}' salvo no auto-bypass ({n} PID(s) aplicado(s) agora ✓)");
+                    } else {
+                        println!("[+] '{clean}' salvo em config.toml (sincronize no sistema com `sudo ghost service install --system --allow-lan`)");
+                    }
+                } else {
+                    println!("[i] '{clean}' já está na lista de auto-bypass");
+                }
+                Ok(())
+            }
+            cli::SplitTunnelAction::AppRemove { name } => {
+                let clean = name.trim().to_ascii_lowercase();
+                cfg.firewall.bypass_apps.retain(|a| !a.eq_ignore_ascii_case(&clean));
+                cfg.save()?;
+                if daemon::is_root() {
+                    let _ = cfg.sync_system_config(cfg.firewall.allow_lan);
+                }
+                println!("[+] '{clean}' removido da lista de auto-bypass");
+                Ok(())
+            }
         },
         Command::Lockdown { action } => match action {
             SwitchAction::On => {
@@ -551,6 +584,12 @@ fn cmd_on(cfg: &Config, transparent: bool, no_killswitch: bool, allow_lan: bool,
             // Se um firewall externo (ex.: nftables do Mullvad) bloquear o REDIRECT, reverte na
             // hora para NUNCA deixar a máquina sem internet!
             if firewall::verify_transparent_connectivity() {
+                if !cfg.firewall.bypass_apps.is_empty() {
+                    let n = bypass::sync_bypass_apps(&cfg.firewall.bypass_apps);
+                    if n > 0 {
+                        println!("[+] auto-bypass: {n} processo(s) ({}) fora do Tor", cfg.firewall.bypass_apps.join(", "));
+                    }
+                }
                 println!("[+] proxy transparente ATIVO e VALIDADO ✓ — TODO o sistema sai pelo túnel");
             } else {
                 transparent_active = false;
