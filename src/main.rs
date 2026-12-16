@@ -548,6 +548,9 @@ fn cmd_on(cfg: &Config, transparent: bool, no_killswitch: bool, allow_lan: bool,
 
     let mut transparent_active = transparent;
     if profile.privileged {
+        if config::sudo_user().is_some() {
+            let _ = cfg.sync_system_config(allow_lan);
+        }
         let uid = firewall::target_uid(true)?;
         if let Some(ext_vpn) = firewall::detect_conflicting_vpn() {
             println!(

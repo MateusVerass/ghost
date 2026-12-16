@@ -223,10 +223,44 @@ pub fn ensure_cgroup_dir_silent() -> bool {
     dir.exists()
 }
 
+/// Verifica se um processo (`comm` + argv[0] completo `cmd0`) bate com algum app
+/// configurado em `firewall.bypass_apps`.
+///
+/// Nunca dá match em `ghost` nem `tor` (evita auto-bypass acidental).
+/// Verifica:
+/// - `comm` (ex.: `agy`, `opencode`, `antigravity`),
+/// - nome do binário `cmd_base` (ex.: `agy`),
+/// - segmentos de diretório em `cmd0` (ex.: `/snap/antigravity/.../language_server`
+///   bate com `"antigravity"`!).
+pub fn matches_bypass_app(comm: &str, cmd0: &str, needles: &[String]) -> bool {
+    let comm_l = comm.trim().to_ascii_lowercase();
+    if comm_l == "ghost" || comm_l == "tor" {
+        return false;
+    }
+    let cmd0_l = cmd0.trim().to_ascii_lowercase();
+    let cmd_base = Path::new(&cmd0_l)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if cmd_base == "ghost" || cmd_base == "tor" {
+        return false;
+    }
+    needles.iter().any(|n| {
+        if comm_l == *n || cmd_base == *n || comm_l.starts_with(n) || cmd_base.starts_with(n) {
+            return true;
+        }
+        // Também casa binários auxiliares dentro do diretório do app (ex.:
+        // `/snap/antigravity/91/opt/antigravity/resources/bin/language_server`)
+        cmd0_l
+            .split('/')
+            .any(|seg| !seg.is_empty() && (seg == *n || seg.starts_with(n)))
+    })
+}
+
 /// Sincroniza automaticamente todos os processos em execução cujos nomes/binários
-/// batem com `apps` (ex.: `["opencode", "agy"]`) para dentro do cgroup `ghost-bypass`.
-/// Chamado periodicamente pelo `ghost-watchdog.service` (root) para que apps
-/// whitelisted nunca precisem ser adicionados manualmente após reiniciar.
+/// batem com `apps` (ex.: `["opencode", "agy", "antigravity"]`) para dentro do cgroup
+/// `ghost-bypass`. Chamado periodicamente pelo `ghost-watchdog.service` (root) para que
+/// apps whitelisted nunca precisem ser adicionados manualmente após reiniciar.
 pub fn sync_bypass_apps(apps: &[String]) -> usize {
     if apps.is_empty() || !ensure_cgroup_dir_silent() {
         return 0;
@@ -253,26 +287,46 @@ pub fn sync_bypass_apps(apps: &[String]) -> usize {
         if pid <= 1 || existing.contains(&pid) {
             continue;
         }
-        let comm = std::fs::read_to_string(entry.path().join("comm"))
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
+        let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
         let cmd0 = std::fs::read(entry.path().join("cmdline"))
             .ok()
-            .and_then(|b| b.split(|&x| x == 0).next().map(|s| String::from_utf8_lossy(s).to_ascii_lowercase()))
+            .and_then(|b| {
+                b.split(|&x| x == 0)
+                    .next()
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+            })
             .unwrap_or_default();
-        let cmd_base = Path::new(&cmd0)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
 
-        let matched = needles.iter().any(|n| {
-            comm == *n || cmd_base == *n || comm.starts_with(n) || cmd_base.starts_with(n)
-        });
-        if matched && std::fs::write(&procs_file, format!("{pid}\n")).is_ok() {
+        if matches_bypass_app(&comm, &cmd0, &needles)
+            && std::fs::write(&procs_file, format!("{pid}\n")).is_ok()
+        {
             added += 1;
         }
     }
     added
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_app_comm_base_and_helper_path() {
+        let needles = vec![
+            "opencode".to_string(),
+            "agy".to_string(),
+            "antigravity".to_string(),
+        ];
+        assert!(matches_bypass_app("agy", "/home/u/.local/bin/agy", &needles));
+        assert!(matches_bypass_app("opencode", "opencode", &needles));
+        assert!(matches_bypass_app("opencode-pty", "/home/u/.cache/opencode/bin/opencode-pty", &needles));
+        assert!(matches_bypass_app(
+            "language_server",
+            "/snap/antigravity/91/opt/antigravity/resources/bin/language_server",
+            &needles
+        ));
+        assert!(!matches_bypass_app("firefox", "/usr/lib/firefox/firefox", &needles));
+        assert!(!matches_bypass_app("ghost", "/usr/local/bin/ghost", &needles));
+        assert!(!matches_bypass_app("tor", "/usr/bin/tor", &needles));
+    }
 }

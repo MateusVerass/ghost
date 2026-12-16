@@ -133,6 +133,8 @@ pub fn run(cfg: &Config, interval_secs: u64, keep_tor: bool, chaff: bool) -> Res
     let mut synced_clock = false;
     let mut last_stale: Option<Instant> = None;
     let mut last_deep_probe: Option<Instant> = None;
+    let mut last_cfg_reload = Instant::now();
+    let mut bypass_apps = cfg.firewall.bypass_apps.clone();
     let mut consecutive_probe_failures: u32 = 0;
     let mut spawned_tor: Option<Child> = None;
     let use_chaff = chaff || cfg.chaff.enabled;
@@ -165,10 +167,18 @@ pub fn run(cfg: &Config, interval_secs: u64, keep_tor: bool, chaff: bool) -> Res
 
         let armed = is_armed();
 
+        // Recarrega `bypass_apps` a cada 15s para refletir mudanças sem reiniciar o serviço
+        if last_cfg_reload.elapsed() >= Duration::from_secs(15) {
+            last_cfg_reload = Instant::now();
+            if let Ok(fresh) = Config::load() {
+                bypass_apps = fresh.firewall.bypass_apps;
+            }
+        }
+
         // Auto-split-tunnel persistente: mantém apps de `firewall.bypass_apps`
-        // (ex.: opencode, agy) no cgroup v2 `ghost-bypass` automaticamente!
-        if daemon::is_root() && !cfg.firewall.bypass_apps.is_empty() {
-            let n = crate::bypass::sync_bypass_apps(&cfg.firewall.bypass_apps);
+        // (ex.: opencode, agy, antigravity) no cgroup v2 `ghost-bypass` automaticamente!
+        if daemon::is_root() && !bypass_apps.is_empty() {
+            let n = crate::bypass::sync_bypass_apps(&bypass_apps);
             if n > 0 {
                 log(&format!("auto-bypass: {n} processo(s) movido(s) p/ cgroup ghost-bypass"));
             }

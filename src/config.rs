@@ -483,6 +483,11 @@ impl Config {
                 source: e,
             });
         }
+        // Quando rodando como root (sudo), sincroniza também /etc/ghost/config.toml
+        // para que ghost.service e ghost-watchdog.service nunca fiquem defasados.
+        if unsafe { libc::geteuid() == 0 } && path != Path::new(SYSTEM_CONFIG_PATH) {
+            let _ = self.sync_system_config(self.firewall.allow_lan);
+        }
         Ok(path)
     }
 

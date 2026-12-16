@@ -269,12 +269,12 @@ pub fn killswitch_on(uid: u32, allow_lan: bool) -> Result<()> {
     let bypass_gid = crate::bypass::ensure_bypass_group().ok();
     let cg_ok = crate::bypass::ensure_cgroup_dir_silent();
     let cg_ks4 = if cg_ok {
-        format!("-A {CHAIN_KS4} -m cgroup --path /ghost-bypass -j ACCEPT\n")
+        format!("-A {CHAIN_KS4} -m cgroup --path ghost-bypass -j ACCEPT\n")
     } else {
         String::new()
     };
     let cg_ks6 = if cg_ok {
-        format!("-A {CHAIN_KS6} -m cgroup --path /ghost-bypass -j ACCEPT\n")
+        format!("-A {CHAIN_KS6} -m cgroup --path ghost-bypass -j ACCEPT\n")
     } else {
         String::new()
     };
@@ -425,17 +425,17 @@ pub fn transparent_on(uid: u32, trans_port: u16, dns_port: u16) -> Result<()> {
     let bypass_gid = crate::bypass::ensure_bypass_group().ok();
     let cg_ok = crate::bypass::ensure_cgroup_dir_silent();
     let cg_nat = if cg_ok {
-        format!("-A {CHAIN_NAT} -m cgroup --path /ghost-bypass -j RETURN\n")
+        format!("-A {CHAIN_NAT} -m cgroup --path ghost-bypass -j RETURN\n")
     } else {
         String::new()
     };
     let cg_t4 = if cg_ok {
-        format!("-A {CHAIN_T4} -m cgroup --path /ghost-bypass -j ACCEPT\n")
+        format!("-A {CHAIN_T4} -m cgroup --path ghost-bypass -j ACCEPT\n")
     } else {
         String::new()
     };
     let cg_t6 = if cg_ok {
-        format!("-A {CHAIN_T6} -m cgroup --path /ghost-bypass -j ACCEPT\n")
+        format!("-A {CHAIN_T6} -m cgroup --path ghost-bypass -j ACCEPT\n")
     } else {
         String::new()
     };
@@ -518,7 +518,13 @@ pub fn transparent_on(uid: u32, trans_port: u16, dns_port: u16) -> Result<()> {
         ensure_jump_first(ipt_bin(), None, CHAIN_T4)?;
         apply_restore(ipt6_restore_bin(), &v6_filter)?;
         ensure_jump_first(ipt6_bin(), None, CHAIN_T6)?;
-        pin_local_resolv_conf();
+        // Só fixa `/etc/resolv.conf` em `127.0.0.1` quando há VPN externa com nftables
+        // conflitante; em hosts normais preservar o resolv.conf permite que apps em
+        // split-tunnel (`ghost-bypass`) resolvam DNS direto sem ECONNREFUSED em 127.0.0.1:53
+        // enquanto todo o resto segue redirecionado em GHOST_NAT (`udp/53 -> DNSPort`).
+        if detect_conflicting_vpn().is_some() {
+            pin_local_resolv_conf();
+        }
         Ok(())
     })();
 
@@ -553,7 +559,7 @@ pub fn nft_tor_on(
     transparent: Option<(u16, u16)>,
 ) -> Result<()> {
     require_root("killswitch/transparent (nftables)")?;
-    if transparent.is_some() {
+    if transparent.is_some() && detect_conflicting_vpn().is_some() {
         pin_local_resolv_conf();
     }
     let bypass_gid = crate::bypass::lookup_bypass_gid();
