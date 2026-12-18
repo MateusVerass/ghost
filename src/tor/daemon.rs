@@ -33,6 +33,32 @@ const TOR_BIN: &str = "/usr/bin/tor";
 pub const TOR_SYSTEM_USER: &str = "debian-tor";
 pub const DEFAULT_PROFILE: &str = "default";
 
+/// Verifica se o `/usr/bin/tor` instalado tem versão >= `(maj, min, patch)`.
+pub fn tor_version_at_least(maj: u32, min: u32, patch: u32) -> bool {
+    let Ok(out) = Command::new(TOR_BIN).arg("--version").output() else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_tor_version(&text)
+        .map(|v| v >= (maj, min, patch))
+        .unwrap_or(false)
+}
+
+/// Extrai `(major, minor, patch)` de strings como `"Tor version 0.4.8.12."`.
+pub fn parse_tor_version(s: &str) -> Option<(u32, u32, u32)> {
+    for tok in s.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+        let mut parts = clean.split('.');
+        let (Some(a), Some(b), Some(c)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if let (Ok(a), Ok(b), Ok(c)) = (a.parse::<u32>(), b.parse::<u32>(), c.parse::<u32>()) {
+            return Some((a, b, c));
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -372,6 +398,24 @@ pub fn build_torrc(cfg: &Config, p: &Profile) -> Result<String> {
     s.push_str("DormantTimeoutEnabled 0\n");
     s.push_str("KeepalivePeriod 60\n");
     s.push_str("ClientDNSRejectInternalAddresses 1\n");
+    // Proteção contra ataques de descoberta de guard em serviços .onion (Tor >= 0.4.7)
+    if tor_version_at_least(0, 4, 7) {
+        s.push_str("VanguardsLiteEnabled 1\n");
+    }
+    // Tor Conflux (Proposal 329 — Multipath): usa múltiplos circuitos simultâneos
+    // até o Exit para maior banda ou menor latência (Tor >= 0.4.8).
+    if tor_version_at_least(0, 4, 8) {
+        if cfg.tor.conflux {
+            s.push_str("ConfluxEnabled 1\n");
+            let ux = match cfg.tor.conflux_ux.as_str() {
+                "minux" | "low_latency" => "minux",
+                _ => "throughput",
+            };
+            s.push_str(&format!("ConfluxClientUX {ux}\n"));
+        } else {
+            s.push_str("ConfluxEnabled 0\n");
+        }
+    }
 
     // política geográfica de exits (validação estrita anti-injeção)
     let mut geo = String::new();

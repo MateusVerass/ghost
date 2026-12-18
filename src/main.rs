@@ -20,6 +20,7 @@ mod doctor;
 mod error;
 mod exit_setup;
 mod firewall;
+mod harden;
 mod mac;
 mod net;
 mod nft;
@@ -28,8 +29,10 @@ mod panic;
 mod persona;
 mod proxy;
 mod sandbox;
+mod scrub;
 mod seccomp;
 mod service;
+mod share;
 mod timesync;
 mod tor;
 mod tun;
@@ -424,6 +427,35 @@ fn run(cmd: &Command, cfg: &mut Config) -> Result<()> {
                 Ok(())
             }
         },
+        Command::Harden { action } => match action {
+            cli::HardenAction::Apply => harden::apply(),
+            cli::HardenAction::Status => {
+                print!("{}", harden::status());
+                Ok(())
+            }
+            cli::HardenAction::Restore => harden::restore(),
+        },
+        Command::Scrub { file, out, in_place } => {
+            let rep = scrub::scrub_file(
+                std::path::Path::new(file),
+                out.as_deref().map(std::path::Path::new),
+                *in_place,
+            )?;
+            println!(
+                "[+] {} limpo → {} ({} B → {} B · {} item(ns) removido(s))",
+                rep.format,
+                rep.output_path.display(),
+                rep.original_bytes,
+                rep.cleaned_bytes,
+                rep.removed_items.len()
+            );
+            for item in &rep.removed_items {
+                println!("    - {item}");
+            }
+            Ok(())
+        }
+        Command::Share { target, public, pow } => share::run(cfg, target, *public, *pow),
+        Command::Mode { profile } => cmd_mode(cfg, profile),
         Command::Firefox { persona, clean_exit, exit_proxy, chaff, ublock, args } => {
             let ep = exit_proxy.as_deref().map(chain::Proxy::parse).transpose()?;
             let code = sandbox::run(
@@ -1040,10 +1072,22 @@ fn cmd_timesync(cfg: &Config, apply: bool) -> Result<()> {
 fn cmd_vpn(cfg: &Config, action: &cli::VpnAction) -> Result<()> {
     use cli::VpnAction as V;
     match action {
-        V::Up { conf, allow_lan } => {
-            let st = vpn::up(std::path::Path::new(conf), *allow_lan || cfg.firewall.allow_lan)?;
+        V::Up { conf, allow_lan, exit, pq } => {
+            let st = vpn::up_advanced(
+                std::path::Path::new(conf),
+                *allow_lan || cfg.firewall.allow_lan,
+                exit.as_deref().map(std::path::Path::new),
+                pq.as_deref().map(std::path::Path::new),
+            )?;
+            let extra = match (&st.exit_iface, st.rosenpass_pid) {
+                (Some(ex), Some(pid)) => format!(" · multihop→{ex} · PQC Rosenpass PID {pid}"),
+                (Some(ex), None) => format!(" · multihop→{ex}"),
+                (None, Some(pid)) => format!(" · PQC Rosenpass PID {pid}"),
+                (None, None) => String::new(),
+            };
             println!(
-                "[+] VPN WireGuard '{}' ATIVA → {}:{} · kill switch VPN ATIVO (LAN {})",
+                "[+] VPN {} '{}' ATIVA → {}:{}{extra} · kill switch VPN ATIVO (LAN {})",
+                st.driver,
                 st.iface,
                 st.endpoint_ip,
                 st.endpoint_port,
@@ -1058,6 +1102,65 @@ fn cmd_vpn(cfg: &Config, action: &cli::VpnAction) -> Result<()> {
             print!("{}", vpn::status());
             Ok(())
         }
+    }
+}
+
+/// Perfis rápidos OPSEC (`ghost mode daily | balanced | stealth`).
+fn cmd_mode(cfg: &mut Config, profile: &str) -> Result<()> {
+    match profile.trim().to_ascii_lowercase().as_str() {
+        "daily" => {
+            cfg.tor.conflux = true;
+            cfg.tor.conflux_ux = "throughput".into();
+            cfg.firewall.allow_lan = true;
+            cfg.chaff.enabled = false;
+            cfg.save()?;
+            if daemon::is_root() {
+                let _ = cmd_off(cfg);
+            }
+            println!("[+] modo DAILY aplicado:");
+            println!("    • internet direta na máquina (velocidade máxima, zero 403)");
+            println!("    • use `ghost browser firefox --clean-exit` ou `ghost run -- <app>` quando precisar de Tor");
+            Ok(())
+        }
+        "balanced" => {
+            cfg.tor.conflux = true;
+            cfg.tor.conflux_ux = "throughput".into();
+            cfg.tor.max_circuit_dirtiness = 600;
+            cfg.firewall.allow_lan = true;
+            cfg.chaff.enabled = false;
+            cfg.save()?;
+            if daemon::is_root() {
+                cmd_on(cfg, true, false, true, false)?;
+            } else {
+                println!("[+] modo BALANCED salvo (Conflux ON, LAN ON, dirtiness=600s)");
+                println!("[i] para ativar na máquina toda agora: sudo ghost mode balanced");
+            }
+            Ok(())
+        }
+        "stealth" => {
+            cfg.tor.conflux = true;
+            cfg.tor.conflux_ux = "minux".into();
+            cfg.tor.max_circuit_dirtiness = 300;
+            cfg.firewall.allow_lan = false;
+            cfg.chaff.enabled = true;
+            cfg.save()?;
+            if daemon::is_root() {
+                let _ = harden::apply();
+                if let Some(iface) = mac::default_iface() {
+                    if let Ok(info) = mac::rotate_keep_vendor(&iface) {
+                        println!("[+] MAC rotacionado em {} → {}", info.iface, info.current);
+                    }
+                }
+                cmd_on(cfg, true, false, false, true)?;
+            } else {
+                println!("[+] modo STEALTH salvo (Conflux minux, DAITA chaff ON, LAN OFF)");
+                println!("[i] para aplicar kernel harden + MAC rotate + kill switch total: sudo ghost mode stealth");
+            }
+            Ok(())
+        }
+        other => Err(error::GhostError::Config(format!(
+            "modo inválido: '{other}' (use: daily | balanced | stealth)"
+        ))),
     }
 }
 

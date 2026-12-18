@@ -256,6 +256,38 @@ pub enum Command {
         #[command(subcommand)]
         action: SettingsAction,
     },
+    /// Endurecimento reversível de kernel `sysctl` (estilo Whonix security-misc: tcp_timestamps, kptr, bpf, ptrace)
+    Harden {
+        #[command(subcommand)]
+        action: HardenAction,
+    },
+    /// Limpa metadados EXIF/GPS/XMP/autoria de JPEG, PNG e PDF offline (estilo Tails MAT2)
+    Scrub {
+        /// Arquivo de entrada (JPEG, PNG ou PDF)
+        file: String,
+        /// Caminho de saída (padrão: <arquivo>.clean.<ext>)
+        #[arg(short, long)]
+        out: Option<String>,
+        /// Sobrescreve o arquivo original no lugar
+        #[arg(long)]
+        in_place: bool,
+    },
+    /// Compartilha um arquivo ou porta TCP local via Onion Service v3 efêmero (estilo OnionShare + PoW anti-DDoS)
+    Share {
+        /// Caminho do arquivo ou número da porta TCP local (ex.: `./doc.pdf` ou `8080`)
+        target: String,
+        /// Desativa token aleatório na URL (usa apenas `/<arquivo>`)
+        #[arg(long)]
+        public: bool,
+        /// Ativa Proof-of-Work anti-DDoS do Tor (>= 0.4.8)
+        #[arg(long, default_value_t = true)]
+        pow: bool,
+    },
+    /// Perfis rápidos OPSEC: `daily` (rápido + sandbox), `balanced` (Tor global + Conflux + LAN) ou `stealth` (máximo)
+    Mode {
+        /// Perfil desejado: `daily`, `balanced` ou `stealth`
+        profile: String,
+    },
     /// Sandbox FAIL-CLOSED por namespaces: app sem rota pra internet, só tor (circuito exclusivo por app)
     Run {
         /// Identidade isolada (persona); default = instância principal
@@ -417,13 +449,19 @@ pub enum MacAction {
 
 #[derive(Subcommand)]
 pub enum VpnAction {
-    /// Sobe túnel WireGuard a partir de um arquivo .conf + arma kill switch VPN (requer sudo)
+    /// Sobe túnel WireGuard/AmneziaWG a partir de um .conf + arma kill switch VPN (requer sudo)
     Up {
         /// Caminho do arquivo WireGuard (.conf)
         conf: String,
         /// Libera acesso à rede local (roteador, NAS, impressora, SSH na LAN)
         #[arg(long)]
         allow_lan: bool,
+        /// Multihop: 2º arquivo WireGuard (.conf) de saída em outro país (entrada → saída)
+        #[arg(long)]
+        exit: Option<String>,
+        /// Criptografia pós-quântica: arquivo Rosenpass (.toml) para rotação contínua de PSK ML-KEM/McEliece
+        #[arg(long)]
+        pq: Option<String>,
     },
     /// Derruba o túnel WireGuard ativo e remove o kill switch VPN (requer sudo)
     Down,
@@ -515,4 +553,14 @@ pub enum SettingsAction {
     Export { path: String },
     /// Valida e importa configurações de um arquivo TOML para `~/.config/ghost/config.toml`
     Import { path: String },
+}
+
+#[derive(Subcommand)]
+pub enum HardenAction {
+    /// Aplica parâmetros sysctl OPSEC no kernel e salva backup dos valores originais (requer sudo)
+    Apply,
+    /// Mostra o estado atual de todos os parâmetros sysctl OPSEC
+    Status,
+    /// Restaura os parâmetros sysctl originais salvos antes do apply (requer sudo)
+    Restore,
 }

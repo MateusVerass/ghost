@@ -198,6 +198,25 @@ impl ControlClient {
         Err(GhostError::Tor(format!("métodos de auth não suportados: {methods}")))
     }
 
+    /// Envia um comando arbitrário validado (ex.: `ADD_ONION`, `DEL_ONION`, `SETCONF`)
+    /// e devolve as linhas de dados da resposta 2xx.
+    pub fn cmd(&mut self, command: &str) -> Result<Vec<String>> {
+        if command.is_empty() || command.contains(['\r', '\n']) {
+            return Err(GhostError::Tor("comando de controle inválido (CR/LF)".into()));
+        }
+        self.send(command)?;
+        let lines = self.read_reply()?;
+        if let Some(last) = lines.last() {
+            if !(200..300).contains(&last.status) {
+                return Err(GhostError::Tor(format!(
+                    "tor respondeu {}: {}",
+                    last.status, last.data
+                )));
+            }
+        }
+        Ok(lines.into_iter().map(|l| l.data).collect())
+    }
+
     /// SIGNAL de acordo com a spec: NEWNYM (nova identidade), HALT, CLEARDNSCACHE...
     pub fn signal(&mut self, sig: &str) -> Result<()> {
         if sig.is_empty() || sig.contains(['\r', '\n', ' ']) {

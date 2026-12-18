@@ -59,6 +59,12 @@ pub struct TorSection {
     /// Backend Tor: "tor" (padrão, `/usr/bin/tor`) ou "arti" (Tor 100% em Rust via `arti proxy`).
     #[serde(default = "default_tor_backend")]
     pub backend: String,
+    /// Tor Conflux (Multipath — Proposal 329): usa múltiplos circuitos em paralelo p/ mais velocidade.
+    #[serde(default = "default_true")]
+    pub conflux: bool,
+    /// Modo Conflux: "throughput" (banda máxima) ou "minux" (menor latência).
+    #[serde(default = "default_conflux_ux")]
+    pub conflux_ux: String,
 }
 
 impl Drop for TorSection {
@@ -90,6 +96,9 @@ fn default_dns() -> u16 {
 fn default_tor_backend() -> String {
     "tor".to_string()
 }
+fn default_conflux_ux() -> String {
+    "throughput".to_string()
+}
 
 impl Default for TorSection {
     fn default() -> Self {
@@ -106,6 +115,8 @@ impl Default for TorSection {
             exclude_nodes: Vec::new(),
             clean_exit: None,
             backend: default_tor_backend(),
+            conflux: true,
+            conflux_ux: default_conflux_ux(),
         }
     }
 }
@@ -350,6 +361,12 @@ impl Config {
             return Err(GhostError::Config(
                 "max_circuit_dirtiness deve ser >= 10 (mínimo do tor)".into(),
             ));
+        }
+        if !matches!(self.tor.conflux_ux.as_str(), "throughput" | "minux" | "high_throughput" | "low_latency") {
+            return Err(GhostError::Config(format!(
+                "tor.conflux_ux inválido: '{}' (use 'throughput' ou 'minux')",
+                self.tor.conflux_ux
+            )));
         }
         let ports = [
             ("socks_port", self.tor.socks_port),

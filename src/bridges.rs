@@ -28,12 +28,38 @@ pub const SNOWFLAKE_DEFAULT_BRIDGES: [&str; 2] = [
 ];
 
 /// Caminho do plugin instalado para um transporte específico.
-/// `webtunnel` exige `lyrebird`; `snowflake` exige `snowflake-client`.
+/// `webtunnel` exige `lyrebird`; `snowflake` usa `lyrebird` (se suportado) ou `snowflake-client`.
 pub fn plugin_for_transport(transport: &str) -> Option<&'static str> {
     match transport {
         "webtunnel" => Path::new(LYREBIRD).exists().then_some(LYREBIRD),
-        "snowflake" => Path::new(SNOWFLAKE_CLIENT).exists().then_some(SNOWFLAKE_CLIENT),
+        "snowflake" => {
+            if Path::new(SNOWFLAKE_CLIENT).exists() {
+                Some(SNOWFLAKE_CLIENT)
+            } else if Path::new(LYREBIRD).exists() {
+                Some(LYREBIRD)
+            } else {
+                None
+            }
+        }
         _ => plugin_path(),
+    }
+}
+
+/// Resumo dos transportes plugáveis instalados no sistema (lyrebird / obfs4proxy / snowflake).
+pub fn installed_transports_summary() -> String {
+    let mut parts = Vec::new();
+    if Path::new(LYREBIRD).exists() {
+        parts.push("lyrebird (obfs4 + webtunnel + snowflake)");
+    } else if Path::new(OBFS4PROXY).exists() {
+        parts.push("obfs4proxy (obfs4)");
+    }
+    if Path::new(SNOWFLAKE_CLIENT).exists() {
+        parts.push("snowflake-client");
+    }
+    if parts.is_empty() {
+        "nenhum (sudo apt install lyrebird)".to_string()
+    } else {
+        parts.join(", ")
     }
 }
 

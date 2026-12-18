@@ -375,6 +375,53 @@ pub fn run(cfg: &Config) -> Result<Vec<Finding>> {
         });
     }
 
+    // 15. Tor Conflux (Multipath Proposal 329) & VanguardsLite
+    let conflux_cap = daemon::tor_version_at_least(0, 4, 8);
+    out.push(Finding {
+        verdict: if conflux_cap && cfg.tor.conflux { Verdict::Ok } else { Verdict::Warn },
+        title: "conflux".into(),
+        detail: if !conflux_cap {
+            "Tor < 0.4.8 (atualize `tor` para habilitar Conflux multipath)".into()
+        } else if cfg.tor.conflux {
+            format!("ATIVO (modo {} · VanguardsLite ON)", cfg.tor.conflux_ux)
+        } else {
+            "desligado em config.toml (tor.conflux = true para multiplicar banda)".into()
+        },
+    });
+
+    // 16. Kernel sysctl hardening (Whonix security-misc)
+    let (h_ok, h_tot) = crate::harden::hardened_score();
+    out.push(Finding {
+        verdict: if h_tot > 0 && h_ok == h_tot { Verdict::Ok } else { Verdict::Warn },
+        title: "kernel harden".into(),
+        detail: if h_tot > 0 && h_ok == h_tot {
+            format!("{h_ok}/{h_tot} parâmetros sysctl OPSEC ativos ✓")
+        } else {
+            format!("{h_ok}/{h_tot} ativos → `sudo ghost harden apply` (reversível)")
+        },
+    });
+
+    // 17. Stack avançada anti-censura / PQC / anti-biometria (lyrebird, rosenpass, wstunnel, kloak, tirdad)
+    let transports = crate::bridges::installed_transports_summary();
+    let rp = crate::vpn::rosenpass_bin().is_some();
+    let ws = crate::vpn::wstunnel_bin().is_some();
+    let kloak = std::path::Path::new("/usr/sbin/kloak").exists()
+        || std::path::Path::new("/usr/bin/kloak").exists();
+    let tirdad = fs::read_to_string("/proc/modules")
+        .map(|m| m.lines().any(|l| l.starts_with("tirdad ")))
+        .unwrap_or(false);
+    out.push(Finding {
+        verdict: Verdict::Ok,
+        title: "stack opsec".into(),
+        detail: format!(
+            "bridges=[{transports}] · rosenpass(PQC)={} · wstunnel={} · kloak={} · tirdad={}",
+            if rp { "ok" } else { "-" },
+            if ws { "ok" } else { "-" },
+            if kloak { "ok" } else { "-" },
+            if tirdad { "ok" } else { "-" },
+        ),
+    });
+
     Ok(out)
 }
 

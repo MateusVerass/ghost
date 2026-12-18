@@ -30,6 +30,32 @@ pub struct VpnState {
     pub allow_lan: bool,
     #[serde(default = "default_driver")]
     pub driver: String,
+    /// Segundo salto opcional (Multihop WireGuard: entrada → saída).
+    #[serde(default)]
+    pub exit_iface: Option<String>,
+    #[serde(default)]
+    pub exit_conf_path: Option<PathBuf>,
+    /// PID opcional do daemon Rosenpass (criptografia pós-quântica ML-KEM/McEliece).
+    #[serde(default)]
+    pub rosenpass_pid: Option<u32>,
+}
+
+pub fn rosenpass_bin() -> Option<&'static str> {
+    for c in ["/usr/bin/rosenpass", "/usr/local/bin/rosenpass", "/sbin/rosenpass"] {
+        if Path::new(c).exists() {
+            return Some(c);
+        }
+    }
+    None
+}
+
+pub fn wstunnel_bin() -> Option<&'static str> {
+    for c in ["/usr/bin/wstunnel", "/usr/local/bin/wstunnel"] {
+        if Path::new(c).exists() {
+            return Some(c);
+        }
+    }
+    None
 }
 
 fn default_driver() -> String {
@@ -147,8 +173,15 @@ fn resolve_endpoint_ip(host: &str, port: u16) -> Result<IpAddr> {
         .ok_or_else(|| GhostError::Net(format!("nenhum IP retornado para '{host}'")))
 }
 
-/// Sobe uma interface WireGuard ou AmneziaWG a partir de `<conf>` e arma o kill switch VPN.
-pub fn up(conf_path: &Path, allow_lan: bool) -> Result<VpnState> {
+/// Sobe uma interface WireGuard ou AmneziaWG a partir de `<conf>`, opcionalmente
+/// com 2º salto Multihop (`exit_conf`) e criptografia pós-quântica Rosenpass (`pq_conf`),
+/// e arma o kill switch VPN.
+pub fn up_advanced(
+    conf_path: &Path,
+    allow_lan: bool,
+    exit_conf: Option<&Path>,
+    pq_conf: Option<&Path>,
+) -> Result<VpnState> {
     if !daemon::is_root() {
         return Err(GhostError::Privilege(format!("vpn up {}", conf_path.display())));
     }
@@ -189,8 +222,73 @@ pub fn up(conf_path: &Path, allow_lan: bool) -> Result<VpnState> {
         )));
     }
 
-    // Arma o kill switch VPN (se falhar, derruba a interface para não ficar sem proteção)
-    if let Err(e) = firewall::vpn_killswitch_on(&iface, ep_ip, ep_port, allow_lan) {
+    // Multihop opcional (2º túnel WireGuard por cima do túnel de entrada)
+    let mut exit_iface: Option<String> = None;
+    let mut exit_canonical: Option<PathBuf> = None;
+    if let Some(ec) = exit_conf {
+        let ecanon = fs::canonicalize(ec).map_err(|e| GhostError::IoContext {
+            ctx: format!("abrir config WireGuard exit {}", ec.display()),
+            source: e,
+        })?;
+        let eiface = ecanon
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| GhostError::Config("nome do arquivo exit .conf inválido".into()))?
+            .to_string();
+        if !mac::valid_iface(&eiface) {
+            let _ = Command::new(runner).arg("down").arg(&canonical).output();
+            return Err(GhostError::Config(format!("interface exit inválida: '{eiface}'")));
+        }
+        let eraw = fs::read_to_string(&ecanon).map_err(GhostError::Io)?;
+        let (erunner, _) = vpn_runner_bin(is_amnezia_conf(&eraw, &ecanon))?;
+        let eout = Command::new(erunner)
+            .arg("up")
+            .arg(&ecanon)
+            .output()
+            .map_err(GhostError::Io)?;
+        if !eout.status.success() {
+            let _ = Command::new(runner).arg("down").arg(&canonical).output();
+            return Err(GhostError::Other(format!(
+                "multihop {erunner} up falhou: {}",
+                String::from_utf8_lossy(&eout.stderr).trim()
+            )));
+        }
+        exit_iface = Some(eiface);
+        exit_canonical = Some(ecanon);
+    }
+
+    // Criptografia Pós-Quântica opcional via Rosenpass (ML-KEM + Classic McEliece PSK)
+    let mut rosenpass_pid: Option<u32> = None;
+    if let Some(pq) = pq_conf {
+        let rp = rosenpass_bin().ok_or_else(|| {
+            GhostError::Other(
+                "Rosenpass não encontrado (instale `rosenpass` p/ PSK pós-quântico no WireGuard)".into(),
+            )
+        })?;
+        let pq_canon = fs::canonicalize(pq).map_err(|e| GhostError::IoContext {
+            ctx: format!("abrir config Rosenpass {}", pq.display()),
+            source: e,
+        })?;
+        let child = Command::new(rp)
+            .args(["exchange-config"])
+            .arg(&pq_canon)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| GhostError::Other(format!("iniciar rosenpass: {e}")))?;
+        rosenpass_pid = Some(child.id());
+    }
+
+    // Arma o kill switch VPN (se falhar, derruba interfaces para não ficar sem proteção)
+    let ks_iface = exit_iface.as_deref().unwrap_or(&iface);
+    if let Err(e) = firewall::vpn_killswitch_on(ks_iface, ep_ip, ep_port, allow_lan) {
+        if let Some(pid) = rosenpass_pid {
+            unsafe { libc::kill(pid as i32, libc::SIGTERM); }
+        }
+        if let Some(ref ec) = exit_canonical {
+            let _ = Command::new(runner).arg("down").arg(ec).output();
+        }
         let _ = Command::new(runner).arg("down").arg(&canonical).output();
         return Err(e);
     }
@@ -202,6 +300,9 @@ pub fn up(conf_path: &Path, allow_lan: bool) -> Result<VpnState> {
         endpoint_port: ep_port,
         allow_lan,
         driver: driver_name.to_string(),
+        exit_iface,
+        exit_conf_path: exit_canonical,
+        rosenpass_pid,
     };
     let sp = state_path()?;
     let json = serde_json::to_string_pretty(&st)?;
@@ -217,6 +318,12 @@ pub fn up(conf_path: &Path, allow_lan: bool) -> Result<VpnState> {
     Ok(st)
 }
 
+/// Wrapper simples para compatibilidade (`up(conf, allow_lan)`).
+#[allow(dead_code)]
+pub fn up(conf_path: &Path, allow_lan: bool) -> Result<VpnState> {
+    up_advanced(conf_path, allow_lan, None, None)
+}
+
 /// Derruba a interface WireGuard ativa e remove o kill switch VPN.
 pub fn down() -> Result<()> {
     if !daemon::is_root() {
@@ -224,8 +331,14 @@ pub fn down() -> Result<()> {
     }
     let _ = firewall::vpn_killswitch_off();
     if let Some(st) = load_state() {
+        if let Some(pid) = st.rosenpass_pid {
+            unsafe { libc::kill(pid as i32, libc::SIGTERM); }
+        }
         let want_awg = st.driver == "amneziawg";
         if let Ok((runner, _)) = vpn_runner_bin(want_awg).or_else(|_| vpn_runner_bin(false)) {
+            if let Some(ref ec) = st.exit_conf_path {
+                let _ = Command::new(runner).arg("down").arg(ec).output();
+            }
             let out = Command::new(runner)
                 .arg("down")
                 .arg(&st.conf_path)
@@ -321,8 +434,17 @@ pub fn status() -> String {
             } else {
                 "desconhecido (use sudo)"
             };
+            let multihop = st
+                .exit_iface
+                .as_deref()
+                .map(|e| format!(" → {e} (multihop)"))
+                .unwrap_or_default();
+            let pq = st
+                .rosenpass_pid
+                .map(|p| format!("ativo (Rosenpass PID {p})"))
+                .unwrap_or_else(|| "desligado".into());
             format!(
-                "VPN ({}) : {} ({})\n  config:      {}\n  endpoint:    {}:{}\n  allow_lan:   {}\n  kill switch: {ks}\n  dica:        `ghost run` / `ghost firefox` agora rodam Tor SOBRE esta VPN (VPN → Tor)\n",
+                "VPN ({}) : {} ({}{multihop})\n  config:      {}\n  endpoint:    {}:{}\n  allow_lan:   {}\n  pós-quântico:{pq}\n  kill switch: {ks}\n  dica:        `ghost run` / `ghost firefox` agora rodam Tor SOBRE esta VPN (VPN → Tor)\n",
                 st.driver,
                 if up { "ATIVA" } else { "INTERFACE AUSENTE ⚠" },
                 st.iface,
