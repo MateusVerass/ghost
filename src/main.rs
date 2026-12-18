@@ -579,6 +579,7 @@ fn cmd_on(cfg: &Config, transparent: bool, no_killswitch: bool, allow_lan: bool,
     println!("    bridges: {}", if bridges::enabled(cfg) { "LIGADAS" } else { "desligadas (tor direto)" });
 
     let mut transparent_active = transparent;
+    let mut exit = String::new();
     if profile.privileged {
         if config::sudo_user().is_some() {
             let _ = cfg.sync_system_config(allow_lan);
@@ -615,10 +616,12 @@ fn cmd_on(cfg: &Config, transparent: bool, no_killswitch: bool, allow_lan: bool,
             }
         }
         if transparent {
-            // Auto-teste fim-a-fim: garante que DNS + TCP transparentes estão passando de verdade.
-            // Se um firewall externo (ex.: nftables do Mullvad) bloquear o REDIRECT, reverte na
-            // hora para NUNCA deixar a máquina sem internet!
-            if firewall::verify_transparent_connectivity() {
+            // Auto-teste fim-a-fim: garante que DNS + TCP transparentes estão passando de verdade
+            // e já reaproveita o Exit IP retornado (evita 2ª requisição HTTPS na subida).
+            if let Some(verified_ip) = firewall::verify_transparent_connectivity() {
+                if !verified_ip.is_empty() {
+                    exit = verified_ip;
+                }
                 if !cfg.firewall.bypass_apps.is_empty() {
                     let n = bypass::sync_bypass_apps(&cfg.firewall.bypass_apps);
                     if n > 0 {
@@ -675,13 +678,16 @@ fn cmd_on(cfg: &Config, transparent: bool, no_killswitch: bool, allow_lan: bool,
         println!("  └─────────────────────────────────────────────────────────────────────┘");
     }
 
-    let mut exit = String::new();
-    match net::exit_ip_via_unix(&profile.socks_sock()) {
-        Ok(v) => {
-            exit = v;
-            println!("[+] exit IP do túnel: {exit}");
+    if exit.is_empty() {
+        match net::exit_ip_via_unix(&profile.socks_sock()) {
+            Ok(v) => {
+                exit = v;
+                println!("[+] exit IP do túnel: {exit}");
+            }
+            Err(e) => println!("[!] exit IP indisponível: {e}"),
         }
-        Err(e) => println!("[!] exit IP indisponível: {e}"),
+    } else {
+        println!("[+] exit IP do túnel: {exit}");
     }
     if profile.privileged && transparent_active {
         if !exit.is_empty() {

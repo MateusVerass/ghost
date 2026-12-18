@@ -385,7 +385,17 @@ pub fn build_torrc(cfg: &Config, p: &Profile) -> Result<String> {
     s.push_str("SafeLogging 1\n");
     s.push_str("AutomapHostsOnResolve 1\n");
     s.push_str("UseEntryGuards 1\n");
-    s.push_str("NumEntryGuards 3\n");
+    // Padrão oficial moderno do Tor (Proposal 271): 1 guard de alta banda evita
+    // misturar guards lentos e reduz exposição a guards maliciosos.
+    s.push_str("NumEntryGuards 1\n");
+    // Otimizações de velocidade sem trade-off de anonimato:
+    // - OptimisticData 1: economiza 1 RTT (-200..500ms) em cada nova conexão HTTPS;
+    // - NumCPUs 0: paraleliza criptografia de células em todos os núcleos;
+    // - LearnCircuitBuildTimeout 1 + MaxClientCircuitsPending 48: descarta circuitos lentos.
+    s.push_str("OptimisticData 1\n");
+    s.push_str("NumCPUs 0\n");
+    s.push_str("LearnCircuitBuildTimeout 1\n");
+    s.push_str("MaxClientCircuitsPending 48\n");
     s.push_str(&format!("MaxCircuitDirtiness {}\n", cfg.tor.max_circuit_dirtiness.max(10)));
     s.push_str("CircuitPadding 1\n");
     s.push_str("ConnectionPadding 1\n");

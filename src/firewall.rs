@@ -626,13 +626,13 @@ pub fn detect_conflicting_vpn() -> Option<String> {
 /// Auto-teste fim-a-fim após ativar o proxy transparente + kill switch:
 /// testa resolução DNS real pela pilha do kernel (capturada por `GHOST_NAT → DNSPort`)
 /// e conexão TCP transparente (`GHOST_NAT → TransPort`) como UID não-Tor.
-/// Se outro firewall (ex.: nftables do Mullvad) estiver bloqueando `REDIRECT`, retorna `false`
-/// em poucos segundos para que o `ghost` reverta as regras em vez de cortar a internet.
-pub fn verify_transparent_connectivity() -> bool {
+/// Retorna `Some(exit_ip)` se passou (reaproveitado no `ghost on` sem 2ª consulta HTTPS),
+/// ou `None` se outro firewall bloqueou o `REDIRECT`.
+pub fn verify_transparent_connectivity() -> Option<String> {
     use std::net::{SocketAddr, TcpStream, UdpSocket};
     use std::time::Duration;
 
-    // 1) Testa DNS UDP/53 transparente (envia query A `torproject.org` para 127.0.0.1:53)
+    // 1) Testa DNS UDP/53 transparente (envia query A `check.torproject.org`)
     let dns_ok = (|| -> bool {
         let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return false };
         let _ = sock.set_read_timeout(Some(Duration::from_secs(6)));
@@ -655,25 +655,31 @@ pub fn verify_transparent_connectivity() -> bool {
         n >= 12 && buf[0] == 0x12 && buf[1] == 0x34 && (buf[3] & 0x0f) == 0 && buf[7] >= 1
     })();
     if !dns_ok {
-        return false;
+        return None;
     }
 
     // 2) Testa HTTP/HTTPS transparente REAL fim-a-fim (SEM proxy explícito!):
     //    prova que DNS (UDP 53 → DNSPort) + TCP 443 (→ TransPort → circuito Tor real)
-    //    estão realmente carregando páginas web, e não apenas aceitando SYN local!
-    let client = match reqwest::blocking::Client::builder()
+    //    estão realmente carregando páginas web e já extrai o Exit IP!
+    let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(12))
         .build()
-    {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
+        .ok()?;
     if let Ok(resp) = client.get("https://check.torproject.org/api/ip").send() {
         if resp.status().is_success() {
             if let Ok(body) = resp.text() {
-                if body.contains("\"IsTor\":true") {
-                    return true;
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if v.get("IsTor").and_then(|b| b.as_bool()) == Some(true) {
+                        let ip = v
+                            .get("IP")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        return Some(ip);
+                    }
+                } else if body.contains("\"IsTor\":true") {
+                    return Some(String::new());
                 }
             }
         }
@@ -681,13 +687,15 @@ pub fn verify_transparent_connectivity() -> bool {
     // Fallback leve caso check.torproject.org esteja lento momentaneamente
     let target = SocketAddr::from(([1, 1, 1, 1], 443));
     if TcpStream::connect_timeout(&target, Duration::from_secs(5)).is_err() {
-        return false;
+        return None;
     }
     client
         .get("https://api.ipify.org")
         .send()
-        .map(|r| r.status().is_success())
-        .unwrap_or(false)
+        .ok()
+        .filter(|r| r.status().is_success())
+        .and_then(|r| r.text().ok())
+        .map(|s| s.trim().to_string())
 }
 
 /// Lockdown total de emergência (`sudo ghost panic`): bloqueia TODO tráfego
