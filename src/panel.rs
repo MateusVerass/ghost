@@ -463,6 +463,26 @@ fn refresh_stats(cfg: &Config, d: &mut Data) {
     };
 
     if !daemon::is_running(&profile) {
+        // Sem sudo, o Tor privilegiado (ghost.service) fica em /run/ghost/ (0700 root),
+        // então `is_running` devolve false mesmo com o túnel 100% ativo na porta SOCKS TCP.
+        let sys_socks_up = !daemon::is_root()
+            && profile.socks_port.is_some_and(|p| {
+                std::net::TcpStream::connect_timeout(
+                    &std::net::SocketAddr::from(([127, 0, 0, 1], p)),
+                    Duration::from_millis(150),
+                )
+                .is_ok()
+            });
+        if sys_socks_up {
+            let p = profile.socks_port.unwrap_or(cfg.tor.socks_port);
+            d.running = true;
+            d.progress = 100;
+            d.mode_label = "Sistema".into();
+            d.socks = format!("127.0.0.1:{p} (sistema)");
+            d.summary = "ativo via ghost.service (sudo ghost panel p/ circuitos/tráfego)".into();
+            push_sample(d, 0.0, 0.0);
+            return;
+        }
         if d.running {
             d.log(format!("tor parou ({})", profile.name));
         }
@@ -599,13 +619,26 @@ fn spawn_ip_job(tx: JobTx, profile: &Profile, gen: u64) {
     thread::spawn(move || {
         let socks = profile.socks_sock();
         let t0 = Instant::now();
-        let exit = net::exit_ip_via_unix(&socks).ok().filter(|s| !s.is_empty());
+        let (exit, is_tor) = match net::exit_ip_via_unix(&socks).ok().filter(|s| !s.is_empty()) {
+            Some(ip) => {
+                let tor = match profile.socks_port {
+                    Some(p) => net::exit_ip_via_tor(&format!("socks5h://127.0.0.1:{p}"))
+                        .map(|(_, t)| t)
+                        .unwrap_or(true),
+                    None => true,
+                };
+                (Some(ip), tor)
+            }
+            None => match profile.socks_port {
+                Some(p) => match net::exit_ip_via_tor(&format!("socks5h://127.0.0.1:{p}")) {
+                    Ok((ip, tor)) => (Some(ip), tor),
+                    Err(_) => (None, false),
+                },
+                None => (None, false),
+            },
+        };
         let rtt_ms = exit.as_ref().map(|_| t0.elapsed().as_millis() as u64);
         let direct = net::direct_ip().ok();
-        let is_tor = match (profile.socks_port, &exit) {
-            (Some(p), Some(_)) => net::exit_ip_via_tor(&format!("socks5h://127.0.0.1:{p}")).map(|(_, t)| t).unwrap_or(false),
-            _ => exit.is_some(),
-        };
         let text = match (&exit, rtt_ms) {
             (Some(ip), Some(ms)) => format!("exit {ip} · tor={is_tor} · {ms}ms"),
             (Some(ip), None) => format!("exit {ip} · tor={is_tor}"),
