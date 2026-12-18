@@ -14,6 +14,7 @@ use crate::error::{GhostError, Result};
 use crate::tor::daemon;
 
 const BACKUP_PATH: &str = "/var/lib/ghost/harden-backup.json";
+const SYSCTL_PERSIST_PATH: &str = "/etc/sysctl.d/99-ghost-opsec.conf";
 
 /// Parâmetro `sysctl` de hardening OPSEC: `(chave, valor_recomendado, motivo)`.
 pub const HARDEN_PARAMS: &[(&str, &str, &str)] = &[
@@ -122,11 +123,22 @@ pub fn apply() -> Result<()> {
         }
     }
 
+    // Persiste em /etc/sysctl.d/99-ghost-opsec.conf para sobreviver a reboots
+    let mut conf = String::from("# Gerenciado por ghost harden apply (reverta com: sudo ghost harden restore)\n");
+    for &(key, want, _) in HARDEN_PARAMS {
+        if read_param(key).is_some() {
+            conf.push_str(&format!("{key} = {want}\n"));
+        }
+    }
+    if Path::new("/etc/sysctl.d").exists() {
+        let _ = fs::write(SYSCTL_PERSIST_PATH, conf);
+    }
+
     println!(
-        "[+] kernel hardening OPSEC aplicado: {applied}/{} parâmetros ativos ({skipped} indisponíveis)",
+        "[+] kernel hardening OPSEC + TCP BBR/FQ aplicado: {applied}/{} ativos ({skipped} indisponíveis)",
         HARDEN_PARAMS.len()
     );
-    println!("[i] para reverter aos valores originais: sudo ghost harden restore");
+    println!("[i] persistido em {SYSCTL_PERSIST_PATH} · para reverter: sudo ghost harden restore");
     Ok(())
 }
 
@@ -153,6 +165,7 @@ pub fn restore() -> Result<()> {
         }
     }
     let _ = fs::remove_file(backup_path);
+    let _ = fs::remove_file(SYSCTL_PERSIST_PATH);
     println!("[+] {restored} parâmetro(s) sysctl restaurado(s) ✓");
     Ok(())
 }

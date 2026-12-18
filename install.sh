@@ -227,6 +227,7 @@ if [[ "$ENABLE_VPN" -eq 1 ]]; then
     "$BIN_DST" service remove >/dev/null 2>&1 || true
     "$BIN_DST" off >/dev/null 2>&1 || true
     "$BIN_DST" dns set --block-ads --block-trackers --block-malware >/dev/null 2>&1 || true
+    run_root "$BIN_DST" harden apply >/dev/null 2>&1 || true
     run_root "$BIN_DST" service install --system --allow-lan
     ok "ghost ativo como VPN padrão! Teste: curl -s https://check.torproject.org/api/ip"
 else
