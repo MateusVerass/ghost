@@ -422,7 +422,13 @@ fn restore_terminal() {
 // ----------------------------------------------------------- coleta ------
 
 fn refresh_stats(cfg: &Config, d: &mut Data) {
-    d.killswitch = crate::firewall::is_active();
+    let pub_fw = if !daemon::is_root() {
+        crate::firewall::load_public_status()
+    } else {
+        None
+    };
+    d.killswitch = crate::firewall::is_active()
+        || pub_fw.as_ref().is_some_and(|ps| ps.killswitch || ps.transparent || ps.vpn || ps.panic);
     d.vpn_label = crate::vpn::load_state()
         .filter(|st| std::path::Path::new(&format!("/sys/class/net/{}", st.iface)).exists())
         .map(|st| st.iface);
@@ -438,7 +444,10 @@ fn refresh_stats(cfg: &Config, d: &mut Data) {
     if cfg.dns.block_social { cats.push("soc"); }
     d.dns_cats = if cats.is_empty() { "off".into() } else { cats.join("/") };
     d.split_pids = crate::bypass::cgroup_list_pids().len();
-    d.fw_backend = crate::firewall::backend_label(cfg).to_string();
+    d.fw_backend = pub_fw
+        .as_ref()
+        .map(|ps| ps.backend.clone())
+        .unwrap_or_else(|| crate::firewall::backend_label(cfg).to_string());
     d.bridges = if crate::bridges::enabled(cfg) {
         let lines = crate::bridges::effective_lines(cfg);
         let t = crate::bridges::transports_needed(&lines).join("/");
@@ -479,8 +488,8 @@ fn refresh_stats(cfg: &Config, d: &mut Data) {
             d.progress = 100;
             d.mode_label = "Sistema".into();
             d.socks = format!("127.0.0.1:{p} (sistema)");
-            d.summary = "ativo via ghost.service (sudo ghost panel p/ circuitos/tráfego)".into();
-            push_sample(d, 0.0, 0.0);
+            d.summary = "ativo via ghost.service (tráfego ao vivo · sudo p/ circuitos)".into();
+            update_traffic_from_proc_net_dev(d);
             return;
         }
         if d.running {
@@ -550,9 +559,60 @@ fn refresh_stats(cfg: &Config, d: &mut Data) {
         Ok(())
     })();
     if ok.is_err() {
-        d.summary = "control sem auth (sudo p/ detalhes)".into();
+        d.summary = "control sem auth (tráfego /proc/net/dev · sudo p/ circuitos)".into();
+        update_traffic_from_proc_net_dev(d);
+    }
+}
+
+/// Soma bytes RX/TX de todas as interfaces de rede físicas/túnel em `/proc/net/dev`
+/// (exclui loopback `lo` e pontes virtuais de containers `docker*`/`br-*`/`veth*`).
+/// Usado quando `ghost panel` roda sem `sudo` contra o `ghost.service` de sistema.
+fn parse_proc_net_dev(raw: &str) -> (u64, u64) {
+    let mut rx_total = 0u64;
+    let mut tx_total = 0u64;
+    for line in raw.lines().skip(2) {
+        let Some((iface_raw, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let iface = iface_raw.trim();
+        if iface == "lo"
+            || iface.starts_with("docker")
+            || iface.starts_with("br-")
+            || iface.starts_with("veth")
+        {
+            continue;
+        }
+        let mut cols = rest.split_whitespace();
+        let rx = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let tx = cols.nth(7).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        rx_total = rx_total.saturating_add(rx);
+        tx_total = tx_total.saturating_add(tx);
+    }
+    (rx_total, tx_total)
+}
+
+fn update_traffic_from_proc_net_dev(d: &mut Data) {
+    let Ok(raw) = std::fs::read_to_string("/proc/net/dev") else {
+        push_sample(d, 0.0, 0.0);
+        return;
+    };
+    let (tr, tw) = parse_proc_net_dev(&raw);
+    let now = Instant::now();
+    if let Some((pr, pw, pt)) = d.prev_traffic {
+        let dt = now.duration_since(pt).as_secs_f64().max(0.1);
+        let dr = tr.saturating_sub(pr);
+        let dw = tw.saturating_sub(pw);
+        d.rate_read = dr as f64 / dt;
+        d.rate_written = dw as f64 / dt;
+        d.total_read = d.total_read.saturating_add(dr);
+        d.total_written = d.total_written.saturating_add(dw);
+        push_sample(d, d.rate_read, d.rate_written);
+    } else {
+        d.rate_read = 0.0;
+        d.rate_written = 0.0;
         push_sample(d, 0.0, 0.0);
     }
+    d.prev_traffic = Some((tr, tw, now));
 }
 
 fn push_sample(d: &mut Data, down: f64, up: f64) {
@@ -1722,5 +1782,18 @@ mod tests {
         assert!(theme_by_name("retro").ascii, "retro usa bordas ASCII");
         assert!(!theme_by_name("dark").ascii);
         assert_eq!(theme_by_name("qualquer-coisa").name, "dark", "desconhecido cai em dark");
+    }
+
+    #[test]
+    fn parses_proc_net_dev_excluding_loopback_and_docker() {
+        let sample = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 9999999     100    0    0    0     0          0         0  8888888     100    0    0    0     0       0          0
+docker0: 555555      10    0    0    0     0          0         0   444444      10    0    0    0     0       0          0
+enp3s0:   10000      50    0    0    0     0          0         0     2500      20    0    0    0     0       0          0
+ wlan0:    5000      25    0    0    0     0          0         0     1500      10    0    0    0     0       0          0
+";
+        assert_eq!(parse_proc_net_dev(sample), (15_000, 4_000));
     }
 }
