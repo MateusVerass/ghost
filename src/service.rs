@@ -355,3 +355,29 @@ pub fn tor_foreground(cfg: &crate::config::Config) -> Result<()> {
         .exec();
     Err(GhostError::Tor(format!("exec /usr/bin/tor falhou: {err}")))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn systemd_quote_escapes_special_chars() {
+        assert_eq!(systemd_quote("/usr/local/bin/ghost"), "\"/usr/local/bin/ghost\"");
+        assert_eq!(
+            systemd_quote("/opt/my \"ghost\" 100%\\bin"),
+            "\"/opt/my \\\"ghost\\\" 100%%\\\\bin\""
+        );
+    }
+
+    #[test]
+    fn system_units_contain_expected_directives() {
+        let main = system_main_unit("/usr/local/bin/ghost", true, true, None).unwrap();
+        assert!(main.contains("KillMode=process"));
+        assert!(main.contains("ExecStart=\"/usr/local/bin/ghost\" on --allow-lan --chaff"));
+        assert!(main.contains("ExecStop=\"/usr/local/bin/ghost\" off"));
+
+        let early = system_early_boot_unit("/usr/local/bin/ghost");
+        assert!(early.contains("Before=network-pre.target ghost.service"));
+        assert!(early.contains("ExecStart=\"/usr/local/bin/ghost\" _early-boot-block"));
+    }
+}

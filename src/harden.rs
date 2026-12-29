@@ -9,12 +9,14 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use crate::error::{GhostError, Result};
 use crate::tor::daemon;
 
 const BACKUP_PATH: &str = "/var/lib/ghost/harden-backup.json";
 const SYSCTL_PERSIST_PATH: &str = "/etc/sysctl.d/99-ghost-opsec.conf";
+const MODULES_LOAD_PATH: &str = "/etc/modules-load.d/99-ghost-bbr.conf";
 
 /// Parâmetro `sysctl` de hardening OPSEC: `(chave, valor_recomendado, motivo)`.
 pub const HARDEN_PARAMS: &[(&str, &str, &str)] = &[
@@ -68,11 +70,57 @@ pub fn hardened_score() -> (usize, usize) {
     (ok, total)
 }
 
+fn modprobe_bin() -> &'static str {
+    for c in ["/usr/sbin/modprobe", "/sbin/modprobe", "/usr/bin/modprobe"] {
+        if Path::new(c).exists() {
+            return c;
+        }
+    }
+    "modprobe"
+}
+
+fn ensure_bbr_module() {
+    let avail = read_param("net.ipv4.tcp_available_congestion_control").unwrap_or_default();
+    if avail.split_whitespace().any(|a| a == "bbr") {
+        return;
+    }
+    let _ = Command::new(modprobe_bin())
+        .arg("tcp_bbr")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn write_root_file(path: &str, content: &str, mode: u32) {
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        let _ = f.write_all(content.as_bytes());
+    }
+}
+
+pub fn render_sysctl_conf(entries: &[(&str, &str)]) -> String {
+    let mut conf = String::from(
+        "# Gerenciado por ghost harden apply (reverta com: sudo ghost harden restore)\n",
+    );
+    for &(key, want) in entries {
+        conf.push_str(&format!("{key} = {want}\n"));
+    }
+    conf
+}
+
 /// Aplica todos os parâmetros `sysctl` OPSEC, guardando backup dos valores anteriores.
 pub fn apply() -> Result<()> {
     if !daemon::is_root() {
         return Err(GhostError::Privilege("harden apply".into()));
     }
+    ensure_bbr_module();
+
     let backup_path = Path::new(BACKUP_PATH);
     let mut backup: BTreeMap<String, String> = if backup_path.exists() {
         fs::read_to_string(backup_path)
@@ -85,6 +133,8 @@ pub fn apply() -> Result<()> {
 
     let mut applied = 0usize;
     let mut skipped = 0usize;
+    let mut persisted: Vec<(&str, &str)> = Vec::new();
+    let mut bbr_active = false;
     for &(key, want, reason) in HARDEN_PARAMS {
         let Some(cur) = read_param(key) else {
             skipped += 1;
@@ -93,11 +143,19 @@ pub fn apply() -> Result<()> {
         backup.entry(key.to_string()).or_insert_with(|| cur.clone());
         if cur == want {
             applied += 1;
+            persisted.push((key, want));
+            if key == "net.ipv4.tcp_congestion_control" && want == "bbr" {
+                bbr_active = true;
+            }
             continue;
         }
         match write_param(key, want) {
             Ok(()) => {
                 applied += 1;
+                persisted.push((key, want));
+                if key == "net.ipv4.tcp_congestion_control" && want == "bbr" {
+                    bbr_active = true;
+                }
                 println!("  ✓ {key:<38} {cur} → {want}  ({reason})");
             }
             Err(e) => {
@@ -111,27 +169,20 @@ pub fn apply() -> Result<()> {
         let _ = fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string_pretty(&backup) {
-        if let Ok(mut f) = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(backup_path)
-        {
-            let _ = f.write_all(json.as_bytes());
-        }
+        write_root_file(BACKUP_PATH, &json, 0o600);
     }
 
-    // Persiste em /etc/sysctl.d/99-ghost-opsec.conf para sobreviver a reboots
-    let mut conf = String::from("# Gerenciado por ghost harden apply (reverta com: sudo ghost harden restore)\n");
-    for &(key, want, _) in HARDEN_PARAMS {
-        if read_param(key).is_some() {
-            conf.push_str(&format!("{key} = {want}\n"));
-        }
+    // Persiste em /etc/sysctl.d/99-ghost-opsec.conf APENAS os parâmetros que funcionaram neste kernel
+    if Path::new("/etc/sysctl.d").exists() && !persisted.is_empty() {
+        let conf = render_sysctl_conf(&persisted);
+        write_root_file(SYSCTL_PERSIST_PATH, &conf, 0o644);
     }
-    if Path::new("/etc/sysctl.d").exists() {
-        let _ = fs::write(SYSCTL_PERSIST_PATH, conf);
+    if bbr_active && Path::new("/etc/modules-load.d").exists() {
+        write_root_file(
+            MODULES_LOAD_PATH,
+            "# Carrega TCP BBR no boot (gerenciado por ghost harden apply)\ntcp_bbr\n",
+            0o644,
+        );
     }
 
     println!(
@@ -166,6 +217,7 @@ pub fn restore() -> Result<()> {
     }
     let _ = fs::remove_file(backup_path);
     let _ = fs::remove_file(SYSCTL_PERSIST_PATH);
+    let _ = fs::remove_file(MODULES_LOAD_PATH);
     println!("[+] {restored} parâmetro(s) sysctl restaurado(s) ✓");
     Ok(())
 }
@@ -214,5 +266,16 @@ mod tests {
             assert!(seen.insert(k), "chave duplicada: {k}");
             assert!(!v.is_empty() && !r.is_empty());
         }
+    }
+
+    #[test]
+    fn render_sysctl_conf_only_includes_passed_entries() {
+        let conf = render_sysctl_conf(&[
+            ("net.core.default_qdisc", "fq"),
+            ("net.ipv4.tcp_congestion_control", "bbr"),
+        ]);
+        assert!(conf.contains("net.core.default_qdisc = fq\n"));
+        assert!(conf.contains("net.ipv4.tcp_congestion_control = bbr\n"));
+        assert!(!conf.contains("tcp_timestamps"));
     }
 }

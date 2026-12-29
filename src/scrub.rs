@@ -44,9 +44,12 @@ pub fn scrub_jpeg(data: &[u8]) -> Result<(Vec<u8>, Vec<String>)> {
         let marker = data[i];
         i += 1;
 
-        // EOI (fim da imagem)
+        // EOI (fim da imagem) — descarta qualquer dado anexado após EOI (ex.: Motion Photo MP4 / trailer XMP)
         if marker == 0xD9 {
             out.extend_from_slice(&[0xFF, 0xD9]);
+            if i < data.len() {
+                removed.push(format!("dados após EOI ({} B)", data.len() - i));
+            }
             break;
         }
         // Marcadores standalone (RST0..RST7, TEM)
@@ -63,23 +66,49 @@ pub fn scrub_jpeg(data: &[u8]) -> Result<(Vec<u8>, Vec<String>)> {
         }
         let seg_end = i + seg_len;
 
-        // SOS (Start of Scan): copia cabeçalho + todo o fluxo comprimido até o final
+        // SOS (Start of Scan): copia cabeçalho + dados de entropia até o próximo marcador real
+        // (respeitando byte-stuffing 0xFF 0x00 e RST0..RST7), suportando JPEGs progressivos
+        // com múltiplos scans e permitindo remover COM entre scans e trailers após EOI.
         if marker == 0xDA {
             out.extend_from_slice(&[0xFF, marker]);
-            out.extend_from_slice(&data[i..]);
-            break;
+            out.extend_from_slice(&data[i..seg_end]);
+            let scan_start = seg_end;
+            let mut j = scan_start;
+            while j < data.len() {
+                if data[j] == 0xFF {
+                    if j + 1 >= data.len() {
+                        j = data.len();
+                        break;
+                    }
+                    let next = data[j + 1];
+                    if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                        j += 2;
+                        continue;
+                    }
+                    if next == 0xFF {
+                        j += 1;
+                        continue;
+                    }
+                    // Próximo marcador real encontrado (ex.: EOI, outro SOS, DHT, COM)
+                    break;
+                }
+                j += 1;
+            }
+            out.extend_from_slice(&data[scan_start..j]);
+            i = j;
+            continue;
         }
 
-        // Remove APP1..APP15 (EXIF, XMP, ICC, IPTC, Adobe) e COM (0xFE)
-        // Mantém APP0 (0xE0 = JFIF) e tabelas essenciais (DQT, DHT, SOF*, DRI).
-        let is_metadata = (0xE1..=0xEF).contains(&marker) || marker == 0xFE;
+        // Remove APP1..APP13, APP15 (EXIF, XMP, ICC, IPTC, Photoshop) e COM (0xFE).
+        // Mantém APP0 (0xE0 = JFIF), APP14 (0xEE = Adobe color space, essencial p/ CMYK/YCCK)
+        // e tabelas essenciais (DQT, DHT, SOF*, DRI).
+        let is_metadata = ((0xE1..=0xEF).contains(&marker) && marker != 0xEE) || marker == 0xFE;
         if is_metadata {
             let label = match marker {
                 0xE1 => "APP1 (EXIF/GPS/XMP)",
                 0xE2 => "APP2 (ICC/FPXR)",
                 0xEC => "APP12 (Ducky/PictureInfo)",
                 0xED => "APP13 (IPTC/Photoshop)",
-                0xEE => "APP14 (Adobe)",
                 0xFE => "COM (comentário)",
                 _ => "APPn (metadados)",
             };
@@ -125,6 +154,9 @@ pub fn scrub_png(data: &[u8]) -> Result<(Vec<u8>, Vec<String>)> {
         }
         i = chunk_end;
         if ctype == b"IEND" {
+            if i < data.len() {
+                removed.push(format!("dados após IEND ({} B)", data.len() - i));
+            }
             break;
         }
     }
@@ -318,6 +350,23 @@ mod tests {
         assert!(!clean.windows(2).any(|w| w == [0xFF, 0xE1]));
         assert!(!clean.windows(2).any(|w| w == [0xFF, 0xFE]));
         assert!(clean.ends_with(&[0xFF, 0xD9]));
+    }
+
+    #[test]
+    fn jpeg_scrub_strips_trailing_data_after_eoi_and_mid_scan_com() {
+        // SOI + APP14(Adobe, mantido) + SOS1 (com byte-stuffing 0xFF 0x00) + COM + SOS2 + EOI + trailer
+        let mut jpg = vec![0xFF, 0xD8];
+        jpg.extend_from_slice(&[0xFF, 0xEE, 0x00, 0x04, b'A', b'd']); // APP14
+        jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x03, 0x01, 0xFF, 0x00, 0xAA]); // SOS1 + entropy
+        jpg.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x04, b'H', b'I']); // COM entre scans
+        jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x03, 0x02, 0xBB, 0xFF, 0xD9]); // SOS2 + EOI
+        jpg.extend_from_slice(b"MOTION_PHOTO_MP4_SECRET");
+        let (clean, rem) = scrub_jpeg(&jpg).unwrap();
+        assert!(clean.windows(2).any(|w| w == [0xFF, 0xEE]), "APP14 deve ser preservado");
+        assert!(!clean.windows(2).any(|w| w == [0xFF, 0xFE]), "COM entre scans deve ser removido");
+        assert!(!clean.windows(6).any(|w| w == b"MOTION"), "trailer após EOI deve ser removido");
+        assert!(clean.ends_with(&[0xFF, 0xD9]));
+        assert_eq!(rem.len(), 2);
     }
 
     #[test]

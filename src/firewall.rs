@@ -6,13 +6,35 @@
 //! (sem janela *fail-open* durante reaplicação) e sem tocar nas regras do ufw,
 //! docker ou firewalld nem nas policies padrão.
 
+use std::fs;
 use std::io::Write;
 use std::net::IpAddr;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 use crate::error::{GhostError, Result};
 use crate::tor::daemon;
+
+/// Snapshot somente-leitura (0644) do estado do firewall privilegiado em `/run`,
+/// permitindo que `ghost status` e barras (Waybar/Polybar) sem `sudo` exibam o
+/// estado real do `ghost.service` sem relaxar as permissões de `/run/ghost` (0700).
+pub const PUBLIC_STATUS_PATH: &str = "/run/ghost-status.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PublicStatus {
+    pub killswitch: bool,
+    pub transparent: bool,
+    pub vpn: bool,
+    pub panic: bool,
+    pub backend: String,
+    pub allow_lan: bool,
+    pub exit_ip: Option<String>,
+    pub updated_at: u64,
+}
 
 const CHAIN_KS4: &str = "GHOST_KS";
 const CHAIN_KS6: &str = "GHOST_KS6";
@@ -337,6 +359,7 @@ pub fn killswitch_off() -> Result<()> {
     if !chain_active(ipt_bin(), None, CHAIN_VPN4) {
         forward_block_off();
     }
+    sync_public_status_auto(None);
     Ok(())
 }
 
@@ -352,6 +375,19 @@ pub fn vpn_killswitch_on(
     require_root("vpn up")?;
     if !crate::mac::valid_iface(iface) {
         return Err(GhostError::Config(format!("interface VPN inválida: '{iface}'")));
+    }
+    let cfg = crate::config::Config::load().unwrap_or_default();
+    if use_nftables(&cfg) {
+        let _ = crate::bypass::ensure_cgroup_dir_silent();
+        let bypass_gid = crate::bypass::lookup_bypass_gid();
+        crate::nft::apply_vpn(
+            iface,
+            &[(endpoint_ip, endpoint_port)],
+            bypass_gid,
+            allow_lan,
+        )?;
+        save_public_status("nftables", allow_lan, None);
+        return Ok(());
     }
     let lan_target = if allow_lan { "ACCEPT" } else { "REJECT" };
     let v4_ep = match endpoint_ip {
@@ -398,6 +434,7 @@ pub fn vpn_killswitch_on(
         let _ = vpn_killswitch_off();
         return Err(e);
     }
+    save_public_status("iptables", allow_lan, None);
     Ok(())
 }
 
@@ -409,6 +446,7 @@ pub fn vpn_killswitch_off() -> Result<()> {
     if !chain_active(ipt_bin(), None, CHAIN_KS4) {
         forward_block_off();
     }
+    sync_public_status_auto(None);
     Ok(())
 }
 
@@ -538,7 +576,7 @@ pub fn transparent_on(uid: u32, trans_port: u16, dns_port: u16) -> Result<()> {
 /// Resolve se deve usar o backend nativo `nftables` conforme `config.toml`.
 pub fn use_nftables(cfg: &crate::config::Config) -> bool {
     match cfg.firewall.backend.to_ascii_lowercase().as_str() {
-        "nftables" => true,
+        "nftables" => crate::nft::is_available(),
         "iptables" => false,
         _ => crate::nft::is_available(),
     }
@@ -562,6 +600,7 @@ pub fn nft_tor_on(
     if transparent.is_some() && detect_conflicting_vpn().is_some() {
         pin_local_resolv_conf();
     }
+    let _ = crate::bypass::ensure_cgroup_dir_silent();
     let bypass_gid = crate::bypass::lookup_bypass_gid();
     crate::nft::apply_tor(tor_uid, bypass_gid, allow_lan, transparent)
 }
@@ -573,6 +612,7 @@ pub fn transparent_off() -> Result<()> {
     remove_jump(ipt_bin(), Some("nat"), CHAIN_NAT);
     remove_jump(ipt_bin(), None, CHAIN_T4);
     remove_jump(ipt6_bin(), None, CHAIN_T6);
+    sync_public_status_auto(None);
     Ok(())
 }
 
@@ -731,6 +771,7 @@ pub fn panic_lockdown_on() -> Result<()> {
     if crate::nft::is_available() {
         let _ = crate::nft::apply_panic();
     }
+    sync_public_status_auto(None);
     Ok(())
 }
 
@@ -741,6 +782,7 @@ pub fn panic_lockdown_off() -> Result<()> {
         remove_jump_on(ipt_bin(), None, hook, CHAIN_PANIC4);
         remove_jump_on(ipt6_bin(), None, hook, CHAIN_PANIC6);
     }
+    sync_public_status_auto(None);
     Ok(())
 }
 
@@ -836,4 +878,99 @@ pub fn dump() -> String {
         }
     }
     out
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Atualiza `/run/ghost-status.json` (0644) a partir do estado real das regras no kernel.
+/// Se nenhuma regra estiver ativa, remove o arquivo para evitar estado obsoleto.
+pub fn save_public_status(backend: &str, allow_lan: bool, exit_ip: Option<&str>) {
+    if !daemon::is_root() {
+        return;
+    }
+    let st = state();
+    if !st.known || (!st.killswitch && !st.transparent && !st.vpn && !st.panic) {
+        clear_public_status();
+        return;
+    }
+    let snap = PublicStatus {
+        killswitch: st.killswitch,
+        transparent: st.transparent,
+        vpn: st.vpn,
+        panic: st.panic,
+        backend: backend.to_string(),
+        allow_lan,
+        exit_ip: exit_ip.filter(|s| !s.is_empty()).map(|s| s.to_string()),
+        updated_at: unix_now(),
+    };
+    let Ok(json) = serde_json::to_string_pretty(&snap) else { return };
+    let tmp = format!("{PUBLIC_STATUS_PATH}.tmp");
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+    {
+        if f.write_all(json.as_bytes()).is_ok() {
+            let _ = fs::rename(&tmp, PUBLIC_STATUS_PATH);
+        }
+    }
+}
+
+/// Versão automática que infere backend/allow_lan do config atual quando disponível.
+pub fn sync_public_status_auto(exit_ip: Option<&str>) {
+    if !daemon::is_root() {
+        return;
+    }
+    let cfg = crate::config::Config::load().unwrap_or_default();
+    save_public_status(backend_label(&cfg), cfg.firewall.allow_lan, exit_ip);
+}
+
+pub fn clear_public_status() {
+    if daemon::is_root() {
+        let _ = fs::remove_file(PUBLIC_STATUS_PATH);
+    }
+}
+
+/// Lê o snapshot público `/run/ghost-status.json` (funciona sem `sudo`).
+pub fn load_public_status() -> Option<PublicStatus> {
+    let raw = fs::read_to_string(PUBLIC_STATUS_PATH).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_status_roundtrip_json() {
+        let ps = PublicStatus {
+            killswitch: true,
+            transparent: true,
+            vpn: false,
+            panic: false,
+            backend: "nftables".into(),
+            allow_lan: true,
+            exit_ip: Some("192.42.116.16".into()),
+            updated_at: 1_700_000_000,
+        };
+        let raw = serde_json::to_string(&ps).unwrap();
+        let back: PublicStatus = serde_json::from_str(&raw).unwrap();
+        assert_eq!(ps, back);
+    }
+
+    #[test]
+    fn use_nftables_respects_explicit_iptables() {
+        let mut cfg = crate::config::Config::default();
+        cfg.firewall.backend = "iptables".into();
+        assert!(!use_nftables(&cfg));
+        assert_eq!(backend_label(&cfg), "iptables");
+    }
 }

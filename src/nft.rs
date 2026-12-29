@@ -160,8 +160,12 @@ pub fn build_tor_script(
 pub fn build_vpn_script(
     iface: &str,
     endpoints: &[(IpAddr, u16)],
+    bypass_gid: Option<u32>,
     allow_lan: bool,
-) -> String {
+) -> Result<String> {
+    if !crate::mac::valid_iface(iface) {
+        return Err(GhostError::Config(format!("interface VPN inválida: '{iface}'")));
+    }
     let mut s = String::new();
     s.push_str("table inet ghost\n");
     s.push_str("delete table inet ghost\n");
@@ -169,7 +173,14 @@ pub fn build_vpn_script(
     s.push_str("    chain vpn_output {\n");
     s.push_str("        type filter hook output priority 0; policy accept;\n");
     s.push_str("        oifname \"lo\" accept\n");
+    s.push_str("        udp sport 68 udp dport 67 accept\n");
     s.push_str(&format!("        oifname \"{iface}\" accept\n"));
+    if let Some(gid) = bypass_gid {
+        s.push_str(&format!("        meta skgid {gid} accept\n"));
+    }
+    if crate::bypass::cgroup_v2_available() && Path::new("/sys/fs/cgroup/ghost-bypass").exists() {
+        s.push_str("        socket cgroupv2 level 1 \"ghost-bypass\" accept\n");
+    }
     for (ip, port) in endpoints {
         match ip {
             IpAddr::V4(v4) => s.push_str(&format!("        ip daddr {v4} udp dport {port} accept\n")),
@@ -180,10 +191,18 @@ pub fn build_vpn_script(
         s.push_str("        ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } accept\n");
         s.push_str("        ip6 daddr { fe80::/10, fc00::/7 } accept\n");
     }
+    s.push_str("        ip protocol tcp reject with tcp reset\n");
+    s.push_str("        reject with icmpx type admin-prohibited\n");
+    s.push_str("    }\n");
+    s.push_str("    chain vpn_forward {\n");
+    s.push_str("        type filter hook forward priority 0; policy accept;\n");
+    if allow_lan {
+        s.push_str("        ip saddr { 172.16.0.0/12, 192.168.0.0/16 } ip daddr { 172.16.0.0/12, 192.168.0.0/16 } accept\n");
+    }
     s.push_str("        drop\n");
     s.push_str("    }\n");
     s.push_str("}\n");
-    s
+    Ok(s)
 }
 
 /// Gera script atômico `nftables` para lockdown de emergência (`ghost panic`).
@@ -216,9 +235,13 @@ pub fn apply_tor(
     apply_nft(&script)
 }
 
-#[allow(dead_code)]
-pub fn apply_vpn(iface: &str, endpoints: &[(IpAddr, u16)], allow_lan: bool) -> Result<()> {
-    let script = build_vpn_script(iface, endpoints, allow_lan);
+pub fn apply_vpn(
+    iface: &str,
+    endpoints: &[(IpAddr, u16)],
+    bypass_gid: Option<u32>,
+    allow_lan: bool,
+) -> Result<()> {
+    let script = build_vpn_script(iface, endpoints, bypass_gid, allow_lan)?;
     apply_nft(&script)
 }
 
@@ -246,10 +269,20 @@ mod tests {
     #[test]
     fn vpn_nft_script_whitelists_iface_and_endpoint() {
         let ep = vec![(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 51820)];
-        let s = build_vpn_script("wg0", &ep, true);
+        let s = build_vpn_script("wg0", &ep, Some(999), true).unwrap();
         assert!(s.contains("oifname \"wg0\" accept"));
+        assert!(s.contains("udp sport 68 udp dport 67 accept"));
+        assert!(s.contains("meta skgid 999 accept"));
         assert!(s.contains("ip daddr 198.51.100.10 udp dport 51820 accept"));
+        assert!(s.contains("chain vpn_forward"));
         assert!(s.contains("drop"));
+    }
+
+    #[test]
+    fn vpn_nft_script_rejects_injected_iface() {
+        let ep = vec![(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 51820)];
+        assert!(build_vpn_script("wg0\" accept\n#", &ep, None, false).is_err());
+        assert!(build_vpn_script("", &ep, None, false).is_err());
     }
 
     #[test]

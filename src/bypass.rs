@@ -111,10 +111,49 @@ pub fn exec_bypass(cmd: &[String]) -> Result<()> {
         }
     }
 
+    let mut groups: Vec<libc::gid_t> = Vec::new();
+    if let Ok(user) = std::env::var("SUDO_USER") {
+        if let Ok(cuser) = CString::new(user.as_str()) {
+            let mut ngroups: libc::c_int = 64;
+            let mut buf = vec![0 as libc::gid_t; ngroups as usize];
+            let rc = unsafe {
+                libc::getgrouplist(
+                    cuser.as_ptr(),
+                    su.gid as libc::gid_t,
+                    buf.as_mut_ptr(),
+                    &mut ngroups,
+                )
+            };
+            if rc < 0 && ngroups > 0 && ngroups <= 1024 {
+                buf.resize(ngroups as usize, 0);
+                let rc2 = unsafe {
+                    libc::getgrouplist(
+                        cuser.as_ptr(),
+                        su.gid as libc::gid_t,
+                        buf.as_mut_ptr(),
+                        &mut ngroups,
+                    )
+                };
+                if rc2 >= 0 {
+                    buf.truncate(ngroups as usize);
+                    groups = buf;
+                }
+            } else if rc >= 0 {
+                buf.truncate(ngroups as usize);
+                groups = buf;
+            }
+        }
+    }
+    if groups.is_empty() {
+        groups.push(su.gid as libc::gid_t);
+    }
+    if !groups.contains(&(bypass_gid as libc::gid_t)) {
+        groups.push(bypass_gid as libc::gid_t);
+    }
+
     unsafe {
-        // Mantém o GID primário original nos grupos suplementares (para acesso a arquivos)
+        // Mantém TODOS os grupos suplementares reais do usuário (audio, video, render, etc.)
         // e define `bypass_gid` como GID efetivo (usado pelo kernel em `xt_owner --gid-owner`).
-        let groups = [su.gid as libc::gid_t, bypass_gid as libc::gid_t];
         if libc::setgroups(groups.len(), groups.as_ptr()) != 0 {
             return Err(GhostError::Io(std::io::Error::last_os_error()));
         }
@@ -223,44 +262,51 @@ pub fn ensure_cgroup_dir_silent() -> bool {
     dir.exists()
 }
 
-/// Verifica se um processo (`comm` + argv[0] completo `cmd0`) bate com algum app
+/// Verifica se o caminho real do executável (`/proc/<pid>/exe`) bate com algum app
 /// configurado em `firewall.bypass_apps`.
 ///
-/// Nunca dá match em `ghost` nem `tor` (evita auto-bypass acidental).
-/// Verifica:
-/// - `comm` (ex.: `agy`, `opencode`, `antigravity`),
-/// - nome do binário `cmd_base` (ex.: `agy`),
-/// - segmentos de diretório em `cmd0` (ex.: `/snap/antigravity/.../language_server`
-///   bate com `"antigravity"`!).
-pub fn matches_bypass_app(comm: &str, cmd0: &str, needles: &[String]) -> bool {
-    let comm_l = comm.trim().to_ascii_lowercase();
-    if comm_l == "ghost" || comm_l == "tor" {
+/// Segurança contra spoofing:
+/// - Usa o alvo real do symlink `/proc/<pid>/exe` (não `comm` nem `argv[0]`, que
+///   qualquer processo sem privilégio pode falsificar via `prctl(PR_SET_NAME)` / `execve`).
+/// - Rejeita executáveis em diretórios temporários graváveis por qualquer usuário
+///   (`/tmp/`, `/var/tmp/`, `/dev/shm/`).
+/// - Nunca dá match em `ghost` nem `tor`.
+/// - Exige match exato do binário (ou prefixo delimitado `<app>-` / `<app>_`) ou
+///   match exato de um segmento de diretório no caminho real (ex.: `/snap/antigravity/.../language_server`).
+pub fn matches_bypass_exe(exe_path: &str, needles: &[String]) -> bool {
+    let clean = exe_path.trim().trim_end_matches(" (deleted)");
+    if !clean.starts_with('/') {
         return false;
     }
-    let cmd0_l = cmd0.trim().to_ascii_lowercase();
-    let cmd_base = Path::new(&cmd0_l)
+    let exe_l = clean.to_ascii_lowercase();
+    if exe_l.starts_with("/tmp/")
+        || exe_l.starts_with("/var/tmp/")
+        || exe_l.starts_with("/dev/shm/")
+    {
+        return false;
+    }
+    let base = Path::new(&exe_l)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("");
-    if cmd_base == "ghost" || cmd_base == "tor" {
+    if base.is_empty() || base == "ghost" || base == "tor" {
         return false;
     }
     needles.iter().any(|n| {
-        if comm_l == *n || cmd_base == *n || comm_l.starts_with(n) || cmd_base.starts_with(n) {
+        if base == *n
+            || base.starts_with(&format!("{n}-"))
+            || base.starts_with(&format!("{n}_"))
+        {
             return true;
         }
-        // Também casa binários auxiliares dentro do diretório do app (ex.:
-        // `/snap/antigravity/91/opt/antigravity/resources/bin/language_server`)
-        cmd0_l
-            .split('/')
-            .any(|seg| !seg.is_empty() && (seg == *n || seg.starts_with(n)))
+        // Também casa binários auxiliares dentro do diretório do app (match exato de segmento)
+        exe_l.split('/').any(|seg| !seg.is_empty() && seg == *n)
     })
 }
 
-/// Sincroniza automaticamente todos os processos em execução cujos nomes/binários
-/// batem com `apps` (ex.: `["opencode", "agy", "antigravity"]`) para dentro do cgroup
-/// `ghost-bypass`. Chamado periodicamente pelo `ghost-watchdog.service` (root) para que
-/// apps whitelisted nunca precisem ser adicionados manualmente após reiniciar.
+/// Sincroniza automaticamente todos os processos em execução cujos binários reais
+/// (`/proc/<pid>/exe`) batem com `apps` (ex.: `["opencode", "agy", "antigravity"]`)
+/// para dentro do cgroup `ghost-bypass`. Chamado periodicamente pelo `ghost-watchdog.service`.
 pub fn sync_bypass_apps(apps: &[String]) -> usize {
     if apps.is_empty() || !ensure_cgroup_dir_silent() {
         return 0;
@@ -287,17 +333,12 @@ pub fn sync_bypass_apps(apps: &[String]) -> usize {
         if pid <= 1 || existing.contains(&pid) {
             continue;
         }
-        let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
-        let cmd0 = std::fs::read(entry.path().join("cmdline"))
-            .ok()
-            .and_then(|b| {
-                b.split(|&x| x == 0)
-                    .next()
-                    .map(|s| String::from_utf8_lossy(s).into_owned())
-            })
-            .unwrap_or_default();
+        let Ok(exe_target) = std::fs::read_link(entry.path().join("exe")) else {
+            continue;
+        };
+        let exe_str = exe_target.to_string_lossy();
 
-        if matches_bypass_app(&comm, &cmd0, &needles)
+        if matches_bypass_exe(&exe_str, &needles)
             && std::fs::write(&procs_file, format!("{pid}\n")).is_ok()
         {
             added += 1;
@@ -311,22 +352,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matches_app_comm_base_and_helper_path() {
+    fn matches_app_exe_base_helper_and_rejects_spoofing() {
         let needles = vec![
             "opencode".to_string(),
             "agy".to_string(),
             "antigravity".to_string(),
         ];
-        assert!(matches_bypass_app("agy", "/home/u/.local/bin/agy", &needles));
-        assert!(matches_bypass_app("opencode", "opencode", &needles));
-        assert!(matches_bypass_app("opencode-pty", "/home/u/.cache/opencode/bin/opencode-pty", &needles));
-        assert!(matches_bypass_app(
-            "language_server",
+        assert!(matches_bypass_exe("/home/u/.local/bin/agy", &needles));
+        assert!(matches_bypass_exe("/usr/local/bin/opencode", &needles));
+        assert!(matches_bypass_exe("/home/u/.cache/opencode/bin/opencode-pty", &needles));
+        assert!(matches_bypass_exe(
             "/snap/antigravity/91/opt/antigravity/resources/bin/language_server",
             &needles
         ));
-        assert!(!matches_bypass_app("firefox", "/usr/lib/firefox/firefox", &needles));
-        assert!(!matches_bypass_app("ghost", "/usr/local/bin/ghost", &needles));
-        assert!(!matches_bypass_app("tor", "/usr/bin/tor", &needles));
+        assert!(matches_bypass_exe("/home/u/.local/bin/agy (deleted)", &needles));
+        // Anti-spoofing: caminhos relativos, /tmp, prefixo solto e ghost/tor são rejeitados
+        assert!(!matches_bypass_exe("opencode", &needles));
+        assert!(!matches_bypass_exe("/tmp/opencode/malware", &needles));
+        assert!(!matches_bypass_exe("/dev/shm/agy", &needles));
+        assert!(!matches_bypass_exe("/usr/bin/agyfake", &needles));
+        assert!(!matches_bypass_exe("/opt/antigravity-evil/bin/app", &needles));
+        assert!(!matches_bypass_exe("/usr/lib/firefox/firefox", &needles));
+        assert!(!matches_bypass_exe("/usr/local/bin/ghost", &needles));
+        assert!(!matches_bypass_exe("/usr/bin/tor", &needles));
     }
 }

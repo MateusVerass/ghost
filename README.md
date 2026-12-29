@@ -163,6 +163,10 @@ Teclas: `N` nova identidade · `L` leak test DNS · `I` reconsultar IPs · `P` t
 | `sudo ghost vpn up <wg.conf> [--allow-lan]` · `down` · `status` | VPN WireGuard / AmneziaWG + kill switch dedicado |
 | `ghost time-sync [--apply]` | Audita/sincroniza relógio via consenso HTTPS sobre Tor (sem NTP) |
 | `sudo ghost panic` | Lockdown 100% da rede + encerra sandboxes/Tor + limpa caches + gira MAC |
+| `sudo ghost harden apply\|status\|restore` | Aplica/reverte hardening `sysctl` OPSEC + TCP BBR/FQ persistentes (`/etc/sysctl.d`) |
+| `ghost scrub <arquivo> [--in-place]` | Limpa metadados (EXIF/GPS/COM/trailers após EOI em JPEG, chunks PNG, Info/XMP em PDF) |
+| `ghost share <arquivo\|porta> [--public] [--pow]` | Compartilha arquivo (streaming) ou porta local via Onion Service v3 efêmero |
+| `ghost mode <stealth\|speed\|paranoid\|default>` | Perfis rápidos de OPSEC/velocidade |
 | `ghost service install\|remove\|status [--system] [--allow-lan] [--chaff] [--vpn CONF]` | Inicialização automática no boot (usuário ou sistema) |
 | `ghost persona create\|list\|start\|stop\|remove <nome>` | Gerencia identidades Tor isoladas (guards próprios) |
 | `ghost panel [--theme dark\|light\|matrix\|contrast\|retro] [--compact]` | Painel TUI interativo |
@@ -179,7 +183,8 @@ Arquivo `~/.config/ghost/config.toml` (criado automaticamente quando necessário
 ```toml
 [tor]
 isolate_dest = true
-max_circuit_dirtiness = 120
+max_circuit_dirtiness = 600
+conflux = true             # multipath Tor (mais banda e menor latência)
 exit_countries = ["nl", "ch"]
 exclude_exit_countries = ["cn", "ru"]
 # clean_exit = "socks5://198.51.100.10:1080"  # saída limpa fixa opcional (anti-CAPTCHA)
@@ -190,6 +195,8 @@ snowflake = false          # true ativa WebRTC Snowflake zero-config
 
 [firewall]
 allow_lan = false          # true libera RFC1918 (LAN doméstica) com kill switch
+backend = "auto"           # auto (nftables se disponível) | nftables | iptables
+bypass_apps = []           # ex.: ["opencode", "agy"] — auto-sync via cgroup v2 (/proc/PID/exe)
 
 [chaff]
 enabled = false            # true mantém ruído anti-IA (DAITA) ativo no túnel

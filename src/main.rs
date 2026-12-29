@@ -590,7 +590,7 @@ fn cmd_on(cfg: &Config, transparent: bool, no_killswitch: bool, allow_lan: bool,
                 "[i] VPN externa detectada: {ext_vpn} (o Tor já está saindo por dentro dela: VPN → Tor)"
             );
         }
-        let use_nft = cfg.firewall.backend.eq_ignore_ascii_case("nftables") && nft::is_available();
+        let use_nft = firewall::use_nftables(cfg);
         if use_nft && (!no_killswitch || transparent) {
             let tr = transparent.then_some((cfg.tor.trans_port, cfg.tor.dns_port));
             firewall::nft_tor_on(uid, allow_lan, tr)?;
@@ -688,6 +688,14 @@ fn cmd_on(cfg: &Config, transparent: bool, no_killswitch: bool, allow_lan: bool,
         }
     } else {
         println!("[+] exit IP do túnel: {exit}");
+    }
+    if profile.privileged {
+        let fw_backend = if firewall::use_nftables(cfg) { "nftables" } else { "iptables" };
+        firewall::save_public_status(
+            fw_backend,
+            allow_lan,
+            if exit.is_empty() { None } else { Some(exit.as_str()) },
+        );
     }
     if profile.privileged && transparent_active {
         if !exit.is_empty() {
@@ -880,8 +888,31 @@ fn cmd_status(cfg: &Config) -> Result<()> {
     if fw.known {
         println!("kill switch: {}", if fw.killswitch { "ATIVO" } else if fw.ks4 || fw.ks6 { "PARCIAL ⚠" } else { "inativo" });
         println!("transparente: {}", if fw.transparent { "ATIVO" } else if fw.nat || fw.t6 { "PARCIAL ⚠" } else { "inativo" });
+        if fw.panic {
+            println!("lockdown:    ATIVO (panic/early-boot)");
+        }
         if fw.vpn || vpn::load_state().is_some() {
             println!("vpn wg:      {}", if fw.vpn { "ATIVA + kill switch" } else { "configurada (kill switch inativo ⚠)" });
+        }
+    } else if let Some(ps) = firewall::load_public_status() {
+        let lan = if ps.allow_lan { "LAN liberada" } else { "LAN bloqueada" };
+        println!(
+            "kill switch: {} (serviço · backend {})",
+            if ps.killswitch { "ATIVO" } else { "inativo" },
+            ps.backend
+        );
+        println!(
+            "transparente: {} ({lan})",
+            if ps.transparent { "ATIVO" } else { "inativo" }
+        );
+        if ps.panic {
+            println!("lockdown:    ATIVO (panic/early-boot)");
+        }
+        if ps.vpn {
+            println!("vpn wg:      ATIVA + kill switch");
+        }
+        if let Some(ip) = ps.exit_ip {
+            println!("exit IP:     {ip}");
         }
     } else {
         println!("kill switch: desconhecido (use sudo)");
