@@ -549,6 +549,10 @@ pub enum SplitTunnelAction {
     AppAdd { name: String },
     /// Remove um nome de app da lista persistente de auto-bypass
     AppRemove { name: String },
+    /// Adiciona um domínio (ex.: `shodan.io`) ao auto-bypass por domínio via nftables (@bypass_v4)
+    DomainAdd { domain: String },
+    /// Remove um domínio do auto-bypass por domínio
+    DomainRemove { domain: String },
 }
 
 #[derive(Subcommand)]

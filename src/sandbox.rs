@@ -1907,11 +1907,17 @@ pub fn relay_listen(cfg: &Config, listen: &str, upstream: &str) -> Result<()> {
     }
 
     // Sobe o cache DNS local + Content Blocker + filtro instantâneo de AAAA/.lan
+    // + auto-bypass por domínio (`firewall.bypass_domains` → `nftables @bypass_v4`)
     // na frente do DNSPort do Tor (reduz DNS repetido de ~200ms para <0.2ms).
     if cfg.tor.dns_port > 0 {
         if let Some(cport) = crate::dns_filter::cache_port(cfg.tor.dns_port) {
             let filter = crate::dns_filter::DnsFilter::from_config(&cfg.dns);
-            crate::dns_filter::spawn_transparent_dns_cache(cport, cfg.tor.dns_port, filter);
+            crate::dns_filter::spawn_transparent_dns_cache(
+                cport,
+                cfg.tor.dns_port,
+                filter,
+                cfg.firewall.bypass_domains.clone(),
+            );
         }
     }
 

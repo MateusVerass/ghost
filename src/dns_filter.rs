@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -388,20 +388,131 @@ pub fn probe_cache_port(port: u16) -> bool {
     matches!(sock.recv_from(&mut buf), Ok((n, _)) if n >= 12 && buf[0] == 0x42 && buf[1] == 0x24)
 }
 
+/// Verifica se `domain` (ou algum domínio pai) está na lista `bypass_domains`.
+/// Nunca dá match em `.onion`.
+pub fn matches_bypass_domain(domain: &str, bypass: &HashSet<String>) -> bool {
+    if bypass.is_empty() {
+        return false;
+    }
+    let norm = normalize_domain(domain);
+    if norm.is_empty() || norm.ends_with(".onion") {
+        return false;
+    }
+    matches_any_suffix(&norm, bypass)
+}
+
+/// Pula um nome DNS (labels normais ou ponteiro de compressão `0xC0..`) a partir de `pos`.
+fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
+    let mut jumps = 0usize;
+    while pos < pkt.len() {
+        let len = pkt[pos];
+        if len == 0 {
+            return Some(pos + 1);
+        }
+        if (len & 0xC0) == 0xC0 {
+            if pos + 2 > pkt.len() {
+                return None;
+            }
+            return Some(pos + 2);
+        }
+        if len > 63 {
+            return None;
+        }
+        pos = pos.checked_add(1 + len as usize)?;
+        jumps += 1;
+        if jumps > 128 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Extrai todos os registros IPv4 (`TYPE=A`, `CLASS=IN`, `RDLENGTH=4`) da seção Answer
+/// de uma resposta DNS UDP para popular `nftables @bypass_v4`.
+pub fn extract_a_records(pkt: &[u8]) -> Vec<Ipv4Addr> {
+    let mut ips = Vec::new();
+    if pkt.len() < 12 {
+        return ips;
+    }
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
+    if ancount == 0 {
+        return ips;
+    }
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        let Some(next) = skip_dns_name(pkt, pos) else { return ips };
+        if next + 4 > pkt.len() {
+            return ips;
+        }
+        pos = next + 4;
+    }
+    for _ in 0..ancount {
+        let Some(next) = skip_dns_name(pkt, pos) else { break };
+        if next + 10 > pkt.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
+        let rclass = u16::from_be_bytes([pkt[next + 2], pkt[next + 3]]);
+        let rdlen = u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]) as usize;
+        let rdata_start = next + 10;
+        if rdata_start + rdlen > pkt.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            ips.push(Ipv4Addr::new(
+                pkt[rdata_start],
+                pkt[rdata_start + 1],
+                pkt[rdata_start + 2],
+                pkt[rdata_start + 3],
+            ));
+        }
+        pos = rdata_start + rdlen;
+    }
+    ips
+}
+
+fn normalize_domain_set(list: &[String]) -> HashSet<String> {
+    list.iter()
+        .map(|d| normalize_domain(d))
+        .filter(|d| !d.is_empty() && !d.ends_with(".onion"))
+        .collect()
+}
+
 /// Inicia em background o proxy UDP de cache DNS + Content Blocker + bloqueio instantâneo
-/// de sufixos `.lan`/IPv6 (`AAAA`) na frente do `DNSPort` do Tor (`127.0.0.1:upstream_port`).
+/// de sufixos `.lan`/IPv6 (`AAAA`) + auto-bypass por domínio (`nftables @bypass_v4`)
+/// na frente do `DNSPort` do Tor (`127.0.0.1:upstream_port`).
 ///
 /// Reduz DNS repetido de ~200ms (Tor) para <0.2ms e corta ~50% das queries (AAAA + ads/trackers).
-pub fn spawn_transparent_dns_cache(listen_port: u16, upstream_port: u16, filter: DnsFilter) {
+pub fn spawn_transparent_dns_cache(
+    listen_port: u16,
+    upstream_port: u16,
+    filter: DnsFilter,
+    bypass_domains: Vec<String>,
+) {
     let Ok(sock) = UdpSocket::bind(("127.0.0.1", listen_port)) else {
         return;
     };
     let sock = Arc::new(sock);
     let upstream = SocketAddr::from(([127, 0, 0, 1], upstream_port));
     let filter = Arc::new(filter);
+    let bypass_set = Arc::new(Mutex::new(normalize_domain_set(&bypass_domains)));
     let cache: Arc<Mutex<HashMap<(String, u16), (Vec<u8>, Instant)>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let inflight = Arc::new(AtomicUsize::new(0));
+
+    // Recarrega `firewall.bypass_domains` a cada 5s para que `sudo ghost split-tunnel domain-add`
+    // entre em vigor ao vivo sem precisar reiniciar o `ghost.service`.
+    let bypass_reloader = bypass_set.clone();
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(5));
+        if let Ok(cfg) = Config::load() {
+            let fresh = normalize_domain_set(&cfg.firewall.bypass_domains);
+            if let Ok(mut guard) = bypass_reloader.lock() {
+                *guard = fresh;
+            }
+        }
+    });
 
     thread::spawn(move || {
         let mut buf = [0u8; 1500];
@@ -421,8 +532,12 @@ pub fn spawn_transparent_dns_cache(listen_port: u16, upstream_port: u16, filter:
                     }
                     continue;
                 }
+                let is_bypass = bypass_set
+                    .lock()
+                    .map(|s| matches_bypass_domain(&qname, &s))
+                    .unwrap_or(false);
                 // 2) Bloqueio de ads/trackers/malware configurado no ghost dns (<0.1ms)
-                if filter.is_blocked(&qname) {
+                if !is_bypass && filter.is_blocked(&qname) {
                     if let Some(resp) = build_nxdomain_reply(&query) {
                         let _ = sock.send_to(&resp, peer);
                     }
@@ -441,6 +556,10 @@ pub fn spawn_transparent_dns_cache(listen_port: u16, upstream_port: u16, filter:
                     if let Ok(map) = cache.lock() {
                         if let Some((cached, exp)) = map.get(&(qname.clone(), qtype)) {
                             if Instant::now() < *exp && cached.len() >= 12 {
+                                if is_bypass {
+                                    let ips = extract_a_records(cached);
+                                    crate::nft::add_bypass_ips_v4(&ips);
+                                }
                                 let mut reply = cached.clone();
                                 reply[0] = query[0];
                                 reply[1] = query[1];
@@ -469,6 +588,12 @@ pub fn spawn_transparent_dns_cache(listen_port: u16, upstream_port: u16, filter:
                         let (rn, _) = up.recv_from(&mut rbuf).ok()?;
                         if rn >= 12 {
                             let resp = rbuf[..rn].to_vec();
+                            // Para domínios em `bypass_domains`, popula @bypass_v4 no nftables
+                            // ANTES de entregar a resposta DNS ao cliente (zero race condition!)
+                            if is_bypass {
+                                let ips = extract_a_records(&resp);
+                                crate::nft::add_bypass_ips_v4(&ips);
+                            }
                             let _ = sock_c.send_to(&resp, peer);
                             // Cacheia apenas respostas válidas (RCODE 0 NOERROR ou 3 NXDOMAIN)
                             let rcode = resp[3] & 0x0f;
@@ -537,5 +662,33 @@ mod tests {
         assert!(is_local_search_domain("router"));
         assert!(!is_local_search_domain("check.torproject.org"));
         assert!(!is_local_search_domain("example.onion"));
+    }
+
+    #[test]
+    fn extracts_a_records_and_matches_bypass_domains() {
+        let mut set = HashSet::new();
+        set.insert("shodan.io".to_string());
+        assert!(matches_bypass_domain("shodan.io", &set));
+        assert!(matches_bypass_domain("www.shodan.io", &set));
+        assert!(matches_bypass_domain("api.shodan.io", &set));
+        assert!(!matches_bypass_domain("notshodan.io", &set));
+        assert!(!matches_bypass_domain("shodan.io.onion", &set));
+
+        // Pacote DNS resposta com 1 question (a.co) + 1 answer A com ponteiro 0xC0 0x0C -> 104.18.1.2
+        let mut pkt = vec![
+            0x12, 0x34, 0x81, 0x80, // id, flags
+            0x00, 0x01, 0x00, 0x01, // qdcount=1, ancount=1
+            0x00, 0x00, 0x00, 0x00, // nscount=0, arcount=0
+        ];
+        pkt.extend_from_slice(&[1, b'a', 2, b'c', b'o', 0, 0, 1, 0, 1]); // question
+        pkt.extend_from_slice(&[
+            0xC0, 0x0C, // compressed name pointer
+            0x00, 0x01, // TYPE A
+            0x00, 0x01, // CLASS IN
+            0x00, 0x00, 0x01, 0x2C, // TTL 300
+            0x00, 0x04, // RDLENGTH 4
+            104, 18, 1, 2,
+        ]);
+        assert_eq!(extract_a_records(&pkt), vec![Ipv4Addr::new(104, 18, 1, 2)]);
     }
 }

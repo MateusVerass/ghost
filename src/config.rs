@@ -170,6 +170,10 @@ pub struct FirewallSection {
     /// (`cgroup v2 ghost-bypass`) pelo watchdog para evitar HTTP 403 em APIs que bloqueiam Tor.
     #[serde(default)]
     pub bypass_apps: Vec<String>,
+    /// Domínios (ex.: ["shodan.io"]) liberados automaticamente fora do Tor via set dinâmico
+    /// `nftables` (`bypass_v4`) populado pelo cache DNS transparente ao resolver o domínio.
+    #[serde(default)]
+    pub bypass_domains: Vec<String>,
 }
 
 fn default_fw_backend() -> String {
@@ -183,6 +187,7 @@ impl Default for FirewallSection {
             backend: default_fw_backend(),
             lockdown_mode: false,
             bypass_apps: Vec::new(),
+            bypass_domains: Vec::new(),
         }
     }
 }
@@ -420,6 +425,20 @@ impl Config {
                 "firewall.backend inválido: {:?} (use \"auto\" | \"nftables\" | \"iptables\")",
                 self.firewall.backend
             )));
+        }
+        for d in &self.firewall.bypass_domains {
+            let clean = d.trim().trim_end_matches('.').to_ascii_lowercase();
+            if clean.is_empty()
+                || clean.ends_with(".onion")
+                || !clean.contains('.')
+                || !clean
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            {
+                return Err(GhostError::Config(format!(
+                    "firewall.bypass_domains inválido: {d:?}"
+                )));
+            }
         }
         let theme = self.ui.theme.to_ascii_lowercase();
         if !matches!(theme.as_str(), "dark" | "light" | "matrix" | "contrast" | "retro") {

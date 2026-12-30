@@ -341,7 +341,10 @@ fn run(cmd: &Command, cfg: &mut Config) -> Result<()> {
                     }
                 }
                 if !cfg.firewall.bypass_apps.is_empty() {
-                    println!("auto-bypass persistente (config): {}", cfg.firewall.bypass_apps.join(", "));
+                    println!("auto-bypass apps (config): {}", cfg.firewall.bypass_apps.join(", "));
+                }
+                if !cfg.firewall.bypass_domains.is_empty() {
+                    println!("auto-bypass domínios (nftables @bypass_v4): {}", cfg.firewall.bypass_domains.join(", "));
                 }
                 Ok(())
             }
@@ -374,6 +377,45 @@ fn run(cmd: &Command, cfg: &mut Config) -> Result<()> {
                     let _ = cfg.sync_system_config(cfg.firewall.allow_lan);
                 }
                 println!("[+] '{clean}' removido da lista de auto-bypass");
+                Ok(())
+            }
+            cli::SplitTunnelAction::DomainAdd { domain } => {
+                let clean = domain
+                    .trim()
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                if clean.is_empty() || clean.ends_with(".onion") || !clean.contains('.') {
+                    return Err(error::GhostError::Config(format!("domínio inválido: '{domain}'")));
+                }
+                if !cfg.firewall.bypass_domains.iter().any(|d| d.eq_ignore_ascii_case(&clean)) {
+                    cfg.firewall.bypass_domains.push(clean.clone());
+                    cfg.validate()?;
+                    cfg.save()?;
+                    if daemon::is_root() {
+                        let _ = cfg.sync_system_config(cfg.firewall.allow_lan);
+                        println!("[+] '{clean}' (e subdomínios) adicionado ao auto-bypass por domínio ✓");
+                        println!("[i] entra em vigor automaticamente em até 5s no cache DNS + nftables (@bypass_v4)");
+                    } else {
+                        println!("[+] '{clean}' salvo em config.toml (para aplicar no serviço agora: sudo ghost split-tunnel domain-add {clean})");
+                    }
+                } else {
+                    println!("[i] '{clean}' já está na lista de auto-bypass por domínio");
+                }
+                Ok(())
+            }
+            cli::SplitTunnelAction::DomainRemove { domain } => {
+                let clean = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+                cfg.firewall.bypass_domains.retain(|d| !d.eq_ignore_ascii_case(&clean));
+                cfg.save()?;
+                if daemon::is_root() {
+                    let _ = cfg.sync_system_config(cfg.firewall.allow_lan);
+                }
+                println!("[+] '{clean}' removido do auto-bypass por domínio (IPs expiram do @bypass_v4 em até 30m ou no restart)");
                 Ok(())
             }
         },

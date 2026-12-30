@@ -6,7 +6,7 @@
 //! - Desativação instantânea e atômica (`delete table inet ghost`).
 
 use std::io::Write;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -97,6 +97,13 @@ pub fn build_tor_script(
     s.push_str("delete table inet ghost\n");
     s.push_str("table inet ghost {\n");
 
+    // Set dinâmico com timeout para split-tunnel automático por domínio (`firewall.bypass_domains`)
+    s.push_str("    set bypass_v4 {\n");
+    s.push_str("        type ipv4_addr\n");
+    s.push_str("        flags timeout\n");
+    s.push_str("        timeout 30m\n");
+    s.push_str("    }\n");
+
     // Chain de saída (kill switch + anti-vazamento IPv6/UDP)
     s.push_str("    chain ks_output {\n");
     s.push_str("        type filter hook output priority 0; policy accept;\n");
@@ -109,6 +116,7 @@ pub fn build_tor_script(
     if crate::bypass::cgroup_v2_available() && Path::new("/sys/fs/cgroup/ghost-bypass").exists() {
         s.push_str("        socket cgroupv2 level 1 \"ghost-bypass\" accept\n");
     }
+    s.push_str("        ip daddr @bypass_v4 accept\n");
     if allow_lan {
         s.push_str("        ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } accept\n");
         s.push_str("        ip6 daddr { fe80::/10, fc00::/7 } accept\n");
@@ -142,10 +150,11 @@ pub fn build_tor_script(
         if crate::bypass::cgroup_v2_available() && Path::new("/sys/fs/cgroup/ghost-bypass").exists() {
             s.push_str("        socket cgroupv2 level 1 \"ghost-bypass\" return\n");
         }
-        // DNS e .onion ANTES de qualquer return de lo/LAN/CGNAT!
+        // DNS e .onion ANTES de qualquer return de lo/LAN/CGNAT/bypass_v4!
         s.push_str(&format!("        udp dport 53 redirect to :{dns_port}\n"));
         s.push_str(&format!("        tcp dport 53 redirect to :{dns_port}\n"));
         s.push_str(&format!("        ip daddr 127.192.0.0/10 tcp dport 1-65535 redirect to :{trans_port}\n"));
+        s.push_str("        ip daddr @bypass_v4 return\n");
         s.push_str("        oifname \"lo\" return\n");
         s.push_str("        ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } return\n");
         s.push_str(&format!("        ip protocol tcp redirect to :{trans_port}\n"));
@@ -247,6 +256,27 @@ pub fn apply_vpn(
 
 pub fn apply_panic() -> Result<()> {
     apply_nft(&build_panic_script())
+}
+
+/// Adiciona endereços IPv4 públicos ao set dinâmico `inet ghost bypass_v4` (timeout 30m),
+/// permitindo que domínios configurados em `firewall.bypass_domains` saiam fora do Tor
+/// sem reiniciar o firewall.
+pub fn add_bypass_ips_v4(ips: &[Ipv4Addr]) {
+    let Some(bin) = nft_bin() else { return };
+    let valid: Vec<String> = ips
+        .iter()
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() && !ip.is_multicast())
+        .map(|ip| format!("{ip} timeout 30m"))
+        .collect();
+    if valid.is_empty() {
+        return;
+    }
+    let elem = format!("{{ {} }}", valid.join(", "));
+    let _ = Command::new(bin)
+        .args(["add", "element", "inet", "ghost", "bypass_v4", &elem])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 #[cfg(test)]
