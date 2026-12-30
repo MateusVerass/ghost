@@ -192,7 +192,9 @@ fn run(cmd: &Command, cfg: &mut Config) -> Result<()> {
         }
         Command::Stop { all } => cmd_stop(cfg, *all),
         Command::Status => cmd_status(cfg),
-        Command::Nym { count, interval, show_ip } => cmd_nym(cfg, *count, *interval, *show_ip),
+        Command::Nym { count, interval, show_ip, unblock } => {
+            cmd_nym(cfg, *count, *interval, *show_ip, unblock.as_deref())
+        }
         Command::Country { code } => {
             let clean = code.trim().to_ascii_lowercase();
             let target: Option<&str> = if matches!(clean.as_str(), "auto" | "any" | "all" | "none") {
@@ -953,8 +955,74 @@ fn require_socks_url(cfg: &Config) -> Result<String> {
     Ok(format!("socks5h://127.0.0.1:{}", cfg.tor.socks_port))
 }
 
-fn cmd_nym(cfg: &Config, count: u32, interval: u64, show_ip: bool) -> Result<()> {
+fn is_blocked_response(status: u16, body: &str) -> bool {
+    if matches!(status, 403 | 429 | 503) {
+        return true;
+    }
+    let low = body.to_ascii_lowercase();
+    low.contains("sorry, you have been blocked")
+        || low.contains("attention required! | cloudflare")
+        || low.contains("cf-error-details")
+        || low.contains("just a moment...")
+        || low.contains("enable javascript and cookies to continue")
+}
+
+fn probe_url_via_tor(socks_url: &str, url: &str) -> std::result::Result<(u16, bool), String> {
+    let proxy = reqwest::Proxy::all(socks_url).map_err(|e| e.to_string())?;
+    let client = reqwest::blocking::Client::builder()
+        .proxy(proxy)
+        .timeout(Duration::from_secs(12))
+        .user_agent("Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client.get(url).send().map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let body = resp.text().unwrap_or_default();
+    let snippet = if body.len() > 8192 { &body[..8192] } else { &body };
+    Ok((status, is_blocked_response(status, snippet)))
+}
+
+fn cmd_nym(cfg: &Config, count: u32, interval: u64, show_ip: bool, unblock: Option<&str>) -> Result<()> {
     let mut cc = connect_control(cfg)?;
+    if let Some(target_url) = unblock {
+        let socks_url = require_socks_url(cfg)?;
+        let max_tries = if count <= 1 { 6 } else { count };
+        let wait_secs = interval.max(10);
+        println!("[*] buscando exit node limpo para {target_url} (até {max_tries} tentativas)...");
+
+        for attempt in 1..=max_tries {
+            if attempt > 1 {
+                println!("[*] aguardando {wait_secs}s (rate-limit NEWNYM do Tor) e trocando circuito...");
+                thread::sleep(Duration::from_secs(wait_secs));
+                cc.signal("NEWNYM")?;
+                cc.signal("CLEARDNSCACHE")?;
+                thread::sleep(Duration::from_secs(3));
+            }
+            let ip = net::exit_ip_via_tor(&socks_url)
+                .map(|(ip, _)| ip)
+                .unwrap_or_else(|_| "?".into());
+            match probe_url_via_tor(&socks_url, target_url) {
+                Ok((status, false)) => {
+                    println!("[+] [{attempt}/{max_tries}] exit {ip} LIBERADO para {target_url} (HTTP {status}) ✓");
+                    if daemon::is_root() && ip != "?" {
+                        firewall::sync_public_status_auto(Some(&ip));
+                    }
+                    return Ok(());
+                }
+                Ok((status, true)) => {
+                    println!("[!] [{attempt}/{max_tries}] exit {ip} bloqueado (HTTP {status} / Cloudflare)");
+                }
+                Err(e) => {
+                    println!("[!] [{attempt}/{max_tries}] exit {ip} falhou ao testar ({e})");
+                }
+            }
+        }
+        println!("[!] nenhum exit Tor livre após {max_tries} tentativas — esse site provavelmente bloqueia toda a lista de exits do Tor.");
+        println!("[→] use saída limpa sobre Tor:  ghost firefox --clean-exit {target_url}");
+        println!("[→] ou bypass pontual:          sudo ghost bypass -- firefox {target_url}");
+        return Ok(());
+    }
+
     let socks = if show_ip { Some(require_socks_url(cfg)?) } else { None };
     for i in 1..=count {
         if i > 1 {
@@ -967,7 +1035,12 @@ fn cmd_nym(cfg: &Config, count: u32, interval: u64, show_ip: bool) -> Result<()>
             // pequena espera para circuits novos ficarem prontos
             thread::sleep(Duration::from_secs(3));
             match net::exit_ip_via_tor(socks_url) {
-                Ok((ip, tor)) => line.push_str(&format!(" → exit {ip} (tor={tor})")),
+                Ok((ip, tor)) => {
+                    if daemon::is_root() {
+                        firewall::sync_public_status_auto(Some(&ip));
+                    }
+                    line.push_str(&format!(" → exit {ip} (tor={tor})"));
+                }
                 Err(e) => line.push_str(&format!(" → ip indisponível ({e})")),
             }
         }
@@ -1373,4 +1446,18 @@ fn cmd_switch(cfg: &Config, action: &SwitchAction, which: Switch, allow_lan: boo
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_cloudflare_and_http_block_responses() {
+        assert!(is_blocked_response(403, "Forbidden"));
+        assert!(is_blocked_response(429, "Too Many Requests"));
+        assert!(is_blocked_response(200, "<h1>Sorry, you have been blocked</h1>"));
+        assert!(is_blocked_response(200, "<title>Attention Required! | Cloudflare</title>"));
+        assert!(!is_blocked_response(200, "<html><title>Shodan Search Engine</title></html>"));
+    }
 }

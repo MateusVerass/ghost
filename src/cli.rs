@@ -72,6 +72,10 @@ pub enum Command {
         /// Mostra o novo exit IP após cada troca
         #[arg(long)]
         show_ip: bool,
+        /// Rotaciona o exit node automaticamente até encontrar um IP que NÃO seja bloqueado
+        /// pelo site alvo (ex.: `sudo ghost nym --unblock https://www.shodan.io`)
+        #[arg(long, value_name = "URL", num_args = 0..=1, default_missing_value = "https://www.shodan.io")]
+        unblock: Option<String>,
     },
     /// Troca o país do Exit Node ao vivo (ex.: `ghost country nl`, `ch`, `de`, `us` ou `auto`)
     Country {
