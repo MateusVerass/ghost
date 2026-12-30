@@ -420,7 +420,9 @@ pub fn build_torrc(cfg: &Config, p: &Profile) -> Result<String> {
         if cfg.tor.conflux {
             s.push_str("ConfluxEnabled 1\n");
             let ux = match cfg.tor.conflux_ux.as_str() {
-                "minux" | "low_latency" => "minux",
+                "latency" | "minux" | "low_latency" => "latency",
+                "latency_lowmem" => "latency_lowmem",
+                "throughput_lowmem" => "throughput_lowmem",
                 _ => "throughput",
             };
             s.push_str(&format!("ConfluxClientUX {ux}\n"));

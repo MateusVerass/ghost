@@ -97,7 +97,7 @@ fn default_tor_backend() -> String {
     "tor".to_string()
 }
 fn default_conflux_ux() -> String {
-    "minux".to_string()
+    "latency".to_string()
 }
 
 impl Default for TorSection {
@@ -362,9 +362,12 @@ impl Config {
                 "max_circuit_dirtiness deve ser >= 10 (mínimo do tor)".into(),
             ));
         }
-        if !matches!(self.tor.conflux_ux.as_str(), "throughput" | "minux" | "high_throughput" | "low_latency") {
+        if !matches!(
+            self.tor.conflux_ux.as_str(),
+            "latency" | "throughput" | "latency_lowmem" | "throughput_lowmem" | "minux" | "low_latency" | "high_throughput"
+        ) {
             return Err(GhostError::Config(format!(
-                "tor.conflux_ux inválido: '{}' (use 'throughput' ou 'minux')",
+                "tor.conflux_ux inválido: '{}' (use 'latency' ou 'throughput')",
                 self.tor.conflux_ux
             )));
         }
