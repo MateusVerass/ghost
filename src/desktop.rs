@@ -20,6 +20,20 @@ fn applications_dir() -> Result<PathBuf> {
     Ok(base.join("applications"))
 }
 
+fn icons_dir() -> Result<PathBuf> {
+    let base = dirs::data_local_dir()
+        .ok_or_else(|| GhostError::Config("XDG_DATA_HOME/HOME não encontrado".into()))?;
+    Ok(base.join("icons").join("hicolor").join("scalable").join("apps"))
+}
+
+const GHOST_SVG_ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="14" fill="#0b0f17"/>
+  <path d="M32 10c-11 0-18 8-18 19v21l6-5 6 5 6-5 6 5 6-5 6 5V29c0-11-7-19-18-19z" fill="#22c55e"/>
+  <circle cx="25" cy="29" r="3.5" fill="#0b0f17"/>
+  <circle cx="39" cy="29" r="3.5" fill="#0b0f17"/>
+</svg>
+"##;
+
 fn ghost_bin_path() -> String {
     std::env::current_exe()
         .ok()
@@ -30,9 +44,29 @@ fn ghost_bin_path() -> String {
 pub fn install_shortcuts() -> Result<()> {
     let dir = applications_dir()?;
     fs::create_dir_all(&dir).map_err(GhostError::Io)?;
+    if let Ok(idir) = icons_dir() {
+        if fs::create_dir_all(&idir).is_ok() {
+            let _ = fs::write(idir.join("ghost.svg"), GHOST_SVG_ICON);
+        }
+    }
     let bin = ghost_bin_path();
 
     let entries = [
+        (
+            "ghost-ui.desktop",
+            format!(
+                "[Desktop Entry]\n\
+                 Type=Application\n\
+                 Name=Ghost\n\
+                 GenericName=Painel Gráfico OPSEC\n\
+                 Comment=Interface gráfica do ghost — Tor, Kill Switch, DNS Blocker e Auto-Bypass\n\
+                 Exec={bin} ui\n\
+                 Icon=ghost\n\
+                 Terminal=false\n\
+                 Categories=Network;Security;System;\n\
+                 Keywords=tor;vpn;privacy;opsec;ghost;bypass;\n"
+            ),
+        ),
         (
             "ghost-browser.desktop",
             format!(
@@ -41,7 +75,7 @@ pub fn install_shortcuts() -> Result<()> {
                  Name=Ghost Browser (Tor Sandbox)\n\
                  Comment=Navegador isolado em namespace + Landlock + Seccomp sobre Tor\n\
                  Exec={bin} browser firefox --clean-exit\n\
-                 Icon=security-high\n\
+                 Icon=ghost\n\
                  Terminal=false\n\
                  Categories=Network;WebBrowser;Security;\n"
             ),
@@ -79,7 +113,13 @@ pub fn install_shortcuts() -> Result<()> {
         fs::write(&p, body).map_err(GhostError::Io)?;
         println!("[+] atalho instalado: {}", p.display());
     }
+    let _ = std::process::Command::new("update-desktop-database")
+        .arg(&dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
     println!();
+    println!("[+] 'Ghost' já está disponível no seu menu de aplicativos!");
     println!("Dica para Waybar / Polybar / XFCE Panel:");
     println!("  adicione um módulo executando: `ghost desktop bar --json` (ou `ghost desktop bar`)");
     println!("Dica de atalho de teclado global para emergência:");
@@ -89,11 +129,22 @@ pub fn install_shortcuts() -> Result<()> {
 
 pub fn remove_shortcuts() -> Result<()> {
     let dir = applications_dir()?;
-    for name in ["ghost-browser.desktop", "ghost-panel.desktop", "ghost-panic.desktop"] {
+    for name in [
+        "ghost-ui.desktop",
+        "ghost-browser.desktop",
+        "ghost-panel.desktop",
+        "ghost-panic.desktop",
+    ] {
         let p = dir.join(name);
         if p.exists() {
             let _ = fs::remove_file(&p);
             println!("[-] removido: {}", p.display());
+        }
+    }
+    if let Ok(idir) = icons_dir() {
+        let icon = idir.join("ghost.svg");
+        if icon.exists() {
+            let _ = fs::remove_file(&icon);
         }
     }
     Ok(())

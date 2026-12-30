@@ -36,6 +36,7 @@ mod share;
 mod timesync;
 mod tor;
 mod tun;
+mod ui;
 mod vpn;
 mod watchdog;
 
@@ -244,6 +245,7 @@ fn run(cmd: &Command, cfg: &mut Config) -> Result<()> {
             Ok(())
         }
         Command::Panel { theme, compact } => panel::run(cfg, theme.as_deref(), *compact),
+        Command::Ui { port, no_open } => ui::run(*port, !*no_open),
         Command::On { no_transparent, no_killswitch, allow_lan, chaff } => {
             cmd_on(
                 cfg,

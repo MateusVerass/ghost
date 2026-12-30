@@ -138,6 +138,15 @@ pub enum Command {
         #[arg(long)]
         no_validate: bool,
     },
+    /// Abre a interface gráfica local do ghost (127.0.0.1) em janela de aplicativo
+    Ui {
+        /// Porta local em 127.0.0.1 (default: 9159)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Não abre a janela automaticamente (apenas imprime a URL local)
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Gerencia MAC de interface (show | rotate | rotate-vendor | restore)
     Mac {
         /// Interface (default: a da rota default)
