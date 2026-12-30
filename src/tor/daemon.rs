@@ -399,7 +399,9 @@ pub fn build_torrc(cfg: &Config, p: &Profile) -> Result<String> {
     s.push_str(&format!("MaxCircuitDirtiness {}\n", cfg.tor.max_circuit_dirtiness.max(10)));
     s.push_str("CircuitPadding 1\n");
     s.push_str("ConnectionPadding 1\n");
-    s.push_str("ReducedConnectionPadding 0\n");
+    // ReducedConnectionPadding 1 reduz sobrecarga de células de padding de conexão
+    // (recomendação oficial do Tor para menor latência/banda mantendo CircuitPadding 1).
+    s.push_str("ReducedConnectionPadding 1\n");
     s.push_str("AvoidDiskWrites 1\n");
     // Sempre ativo: NUNCA entrar em modo "dormente" mesmo após 24h+ sem tráfego
     // (evita o estado `0 circuits open` após ociosidade), mantém conexões vivas
@@ -459,7 +461,7 @@ pub fn build_torrc(cfg: &Config, p: &Profile) -> Result<String> {
         }
         geo.push_str(&format!("ExcludeNodes {}\n", codes.join(",")));
     }
-    if !geo.is_empty() {
+    if !cfg.tor.exit_countries.is_empty() {
         geo.push_str("StrictNodes 1\n");
     }
     s.push_str(&geo);

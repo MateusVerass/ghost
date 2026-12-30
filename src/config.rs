@@ -97,7 +97,7 @@ fn default_tor_backend() -> String {
     "tor".to_string()
 }
 fn default_conflux_ux() -> String {
-    "throughput".to_string()
+    "minux".to_string()
 }
 
 impl Default for TorSection {

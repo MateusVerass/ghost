@@ -590,9 +590,32 @@ fn cmd_on(cfg: &Config, transparent: bool, no_killswitch: bool, allow_lan: bool,
                 "[i] VPN externa detectada: {ext_vpn} (o Tor já está saindo por dentro dela: VPN → Tor)"
             );
         }
+        // Sobe o relay privilegiado ANTES do firewall para que o cache DNS local
+        // (127.0.0.1:dns_port+1 → Tor DNSPort) já esteja escutando p/ o NAT transparente.
+        if let Err(e) = sandbox::ensure_priv_relay(cfg) {
+            println!("[!] relay pro usuário: {e}");
+        }
+        let effective_dns_port = if transparent {
+            if let Some(cport) = dns_filter::cache_port(cfg.tor.dns_port) {
+                if dns_filter::probe_cache_port(cport) {
+                    let rules = dns_filter::DnsFilter::from_config(&cfg.dns).rule_count();
+                    println!(
+                        "[+] cache DNS local + blocker ATIVO (127.0.0.1:{cport} → Tor {} · {rules} regras · AAAA/LAN instantâneo)",
+                        cfg.tor.dns_port
+                    );
+                    cport
+                } else {
+                    cfg.tor.dns_port
+                }
+            } else {
+                cfg.tor.dns_port
+            }
+        } else {
+            cfg.tor.dns_port
+        };
         let use_nft = firewall::use_nftables(cfg);
         if use_nft && (!no_killswitch || transparent) {
-            let tr = transparent.then_some((cfg.tor.trans_port, cfg.tor.dns_port));
+            let tr = transparent.then_some((cfg.tor.trans_port, effective_dns_port));
             firewall::nft_tor_on(uid, allow_lan, tr)?;
             if !no_killswitch {
                 watchdog::arm(true)?;
@@ -612,7 +635,7 @@ fn cmd_on(cfg: &Config, transparent: bool, no_killswitch: bool, allow_lan: bool,
                 );
             }
             if transparent {
-                firewall::transparent_on(uid, cfg.tor.trans_port, cfg.tor.dns_port)?;
+                firewall::transparent_on(uid, cfg.tor.trans_port, effective_dns_port)?;
             }
         }
         if transparent {
@@ -648,10 +671,6 @@ fn cmd_on(cfg: &Config, transparent: bool, no_killswitch: bool, allow_lan: bool,
         } else {
             println!("[!] SEM transparente: só o tor passa; seus apps comuns ficam SEM internet.");
             println!("    Use `ghost run -- <app>` pra apps isolados, ou `sudo ghost on` (com transparente).");
-        }
-        // expõe o tor privilegiado ao usuário (o sandbox só fala unix socket)
-        if let Err(e) = sandbox::ensure_priv_relay(cfg) {
-            println!("[!] relay pro usuário: {e}");
         }
         // Sobe automaticamente o watchdog em background (auto-cura + time-sync + DAITA chaff)
         let keep_tor_only = !transparent_active;

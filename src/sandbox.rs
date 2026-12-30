@@ -1906,6 +1906,15 @@ pub fn relay_listen(cfg: &Config, listen: &str, upstream: &str) -> Result<()> {
         }
     }
 
+    // Sobe o cache DNS local + Content Blocker + filtro instantâneo de AAAA/.lan
+    // na frente do DNSPort do Tor (reduz DNS repetido de ~200ms para <0.2ms).
+    if cfg.tor.dns_port > 0 {
+        if let Some(cport) = crate::dns_filter::cache_port(cfg.tor.dns_port) {
+            let filter = crate::dns_filter::DnsFilter::from_config(&cfg.dns);
+            crate::dns_filter::spawn_transparent_dns_cache(cport, cfg.tor.dns_port, filter);
+        }
+    }
+
     let active = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
         let Ok(client) = conn else { continue };

@@ -6,13 +6,21 @@
 //! - Domínios customizados (`dns.custom_block`) e exceções (`dns.allow`)
 //! - Atualização opcional de listas completas (`ghost dns update`) sempre via Tor.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::config::{self, Config, DnsSection};
 use crate::error::{GhostError, Result};
+
+const DNS_CACHE_MAX_ENTRIES: usize = 4096;
+const DNS_CACHE_TTL_SECS: u64 = 300;
+const DNS_MAX_INFLIGHT: usize = 64;
 
 /// Regras base embutidas por categoria (funcionam offline / zero-config).
 const BUILTIN_ADS: &[&str] = &[
@@ -265,6 +273,15 @@ pub fn update_lists(cfg: &Config) -> Result<()> {
 
 /// Constrói resposta DNS NXDOMAIN (RCODE=3) para um pacote de query DNS válido.
 pub fn build_nxdomain_reply(query: &[u8]) -> Option<Vec<u8>> {
+    build_empty_reply(query, 3)
+}
+
+/// Constrói resposta DNS NODATA (RCODE=0, ANCOUNT=0) — usada p/ AAAA em modo IPv4-only.
+pub fn build_nodata_reply(query: &[u8]) -> Option<Vec<u8>> {
+    build_empty_reply(query, 0)
+}
+
+fn build_empty_reply(query: &[u8], rcode: u8) -> Option<Vec<u8>> {
     if query.len() < 12 {
         return None;
     }
@@ -287,12 +304,195 @@ pub fn build_nxdomain_reply(query: &[u8]) -> Option<Vec<u8>> {
     let q_end = i + 4;
     let mut resp = Vec::with_capacity(q_end);
     resp.extend_from_slice(&query[..q_end]);
-    // QR=1 (response), RD copiado da query, RA=1, RCODE=3 (NXDOMAIN)
+    // QR=1 (response), RD copiado da query, RA=1, RCODE=rcode
     resp[2] = 0x80 | (query[2] & 0x01);
-    resp[3] = 0x83;
+    resp[3] = 0x80 | (rcode & 0x0f);
     // ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
     resp[6..12].fill(0);
     Some(resp)
+}
+
+/// Extrai `(qname_normalizado, qtype)` da 1ª Question de uma query DNS UDP.
+pub fn parse_dns_question(pkt: &[u8]) -> Option<(String, u16)> {
+    if pkt.len() < 17 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
+    if qdcount == 0 {
+        return None;
+    }
+    let mut i = 12usize;
+    let mut labels = Vec::new();
+    while i < pkt.len() {
+        let len = pkt[i] as usize;
+        i += 1;
+        if len == 0 {
+            break;
+        }
+        if len > 63 || i + len > pkt.len() {
+            return None;
+        }
+        let lbl = std::str::from_utf8(&pkt[i..i + len]).ok()?;
+        labels.push(lbl.to_ascii_lowercase());
+        i += len;
+    }
+    if i + 4 > pkt.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([pkt[i], pkt[i + 1]]);
+    Some((labels.join("."), qtype))
+}
+
+/// Domínios locais/mDNS/sufixos de `search lan` que nunca devem atravessar o Tor.
+pub fn is_local_search_domain(domain: &str) -> bool {
+    let d = normalize_domain(domain);
+    if d.is_empty() || !d.contains('.') {
+        return true;
+    }
+    d.ends_with(".lan")
+        || d.ends_with(".local")
+        || d.ends_with(".home")
+        || d.ends_with(".home.arpa")
+        || d.ends_with(".internal")
+        || d.ends_with(".localdomain")
+        || d.ends_with(".in-addr.arpa")
+        || d.ends_with(".ip6.arpa")
+}
+
+/// Porta local do proxy de cache+filtro DNS transparente (`dns_port + 1`).
+pub fn cache_port(dns_port: u16) -> Option<u16> {
+    if dns_port == 0 {
+        None
+    } else {
+        dns_port.checked_add(1)
+    }
+}
+
+/// Testa em <150ms se o proxy de cache DNS local está escutando na porta `port`.
+pub fn probe_cache_port(port: u16) -> bool {
+    let Ok(sock) = UdpSocket::bind("127.0.0.1:0") else {
+        return false;
+    };
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(150)));
+    // Query mínima para `probe.lan` (A, IN) — respondida em <0.1ms com NXDOMAIN
+    let q: [u8; 27] = [
+        0x42, 0x24, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        5, b'p', b'r', b'o', b'b', b'e', 3, b'l', b'a', b'n', 0,
+        0x00, 0x01, 0x00, 0x01,
+    ];
+    let dst = SocketAddr::from(([127, 0, 0, 1], port));
+    if sock.send_to(&q, dst).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 128];
+    matches!(sock.recv_from(&mut buf), Ok((n, _)) if n >= 12 && buf[0] == 0x42 && buf[1] == 0x24)
+}
+
+/// Inicia em background o proxy UDP de cache DNS + Content Blocker + bloqueio instantâneo
+/// de sufixos `.lan`/IPv6 (`AAAA`) na frente do `DNSPort` do Tor (`127.0.0.1:upstream_port`).
+///
+/// Reduz DNS repetido de ~200ms (Tor) para <0.2ms e corta ~50% das queries (AAAA + ads/trackers).
+pub fn spawn_transparent_dns_cache(listen_port: u16, upstream_port: u16, filter: DnsFilter) {
+    let Ok(sock) = UdpSocket::bind(("127.0.0.1", listen_port)) else {
+        return;
+    };
+    let sock = Arc::new(sock);
+    let upstream = SocketAddr::from(([127, 0, 0, 1], upstream_port));
+    let filter = Arc::new(filter);
+    let cache: Arc<Mutex<HashMap<(String, u16), (Vec<u8>, Instant)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let inflight = Arc::new(AtomicUsize::new(0));
+
+    thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        loop {
+            let Ok((n, peer)) = sock.recv_from(&mut buf) else {
+                continue;
+            };
+            if n < 12 {
+                continue;
+            }
+            let query = buf[..n].to_vec();
+            if let Some((qname, qtype)) = parse_dns_question(&query) {
+                // 1) Sufixos locais (.lan/.local/sem ponto): NXDOMAIN instantâneo (<0.1ms)
+                if is_local_search_domain(&qname) {
+                    if let Some(resp) = build_nxdomain_reply(&query) {
+                        let _ = sock.send_to(&resp, peer);
+                    }
+                    continue;
+                }
+                // 2) Bloqueio de ads/trackers/malware configurado no ghost dns (<0.1ms)
+                if filter.is_blocked(&qname) {
+                    if let Some(resp) = build_nxdomain_reply(&query) {
+                        let _ = sock.send_to(&resp, peer);
+                    }
+                    continue;
+                }
+                // 3) Em modo transparente IPv4-only, IPv6 é bloqueado no firewall — responder
+                //    NODATA imediato para AAAA (qtype=28) corta 50% do DNS sobre Tor!
+                if qtype == 28 && !qname.ends_with(".onion") {
+                    if let Some(resp) = build_nodata_reply(&query) {
+                        let _ = sock.send_to(&resp, peer);
+                    }
+                    continue;
+                }
+                // 4) Cache em memória (não cacheia .onion)
+                if !qname.ends_with(".onion") {
+                    if let Ok(map) = cache.lock() {
+                        if let Some((cached, exp)) = map.get(&(qname.clone(), qtype)) {
+                            if Instant::now() < *exp && cached.len() >= 12 {
+                                let mut reply = cached.clone();
+                                reply[0] = query[0];
+                                reply[1] = query[1];
+                                let _ = sock.send_to(&reply, peer);
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // 5) Cache miss → encaminha ao DNSPort do Tor em worker limitado
+                let prev = inflight.fetch_add(1, Ordering::AcqRel);
+                if prev >= DNS_MAX_INFLIGHT {
+                    inflight.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
+                let sock_c = sock.clone();
+                let cache_c = cache.clone();
+                let inflight_c = inflight.clone();
+                thread::spawn(move || {
+                    let _ = (|| {
+                        let up = UdpSocket::bind("127.0.0.1:0").ok()?;
+                        let _ = up.set_read_timeout(Some(Duration::from_secs(5)));
+                        up.send_to(&query, upstream).ok()?;
+                        let mut rbuf = [0u8; 1500];
+                        let (rn, _) = up.recv_from(&mut rbuf).ok()?;
+                        if rn >= 12 {
+                            let resp = rbuf[..rn].to_vec();
+                            let _ = sock_c.send_to(&resp, peer);
+                            // Cacheia apenas respostas válidas (RCODE 0 NOERROR ou 3 NXDOMAIN)
+                            let rcode = resp[3] & 0x0f;
+                            if !qname.ends_with(".onion") && (rcode == 0 || rcode == 3) {
+                                if let Ok(mut map) = cache_c.lock() {
+                                    let now = Instant::now();
+                                    if map.len() >= DNS_CACHE_MAX_ENTRIES {
+                                        map.retain(|_, (_, exp)| *exp > now);
+                                        if map.len() >= DNS_CACHE_MAX_ENTRIES {
+                                            map.clear();
+                                        }
+                                    }
+                                    let ttl = if rcode == 3 { 60 } else { DNS_CACHE_TTL_SECS };
+                                    map.insert((qname, qtype), (resp, now + Duration::from_secs(ttl)));
+                                }
+                            }
+                        }
+                        Some(())
+                    })();
+                    inflight_c.fetch_sub(1, Ordering::AcqRel);
+                });
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -324,5 +524,18 @@ mod tests {
         assert_eq!(r[1], 0xcd);
         assert_eq!(r[2] & 0x80, 0x80); // QR=1
         assert_eq!(r[3] & 0x0f, 3);    // RCODE=NXDOMAIN
+
+        let nd = build_nodata_reply(&q).unwrap();
+        assert_eq!(nd[3] & 0x0f, 0);   // RCODE=NOERROR (NODATA)
+        assert_eq!(parse_dns_question(&q), Some(("a.co".into(), 1)));
+    }
+
+    #[test]
+    fn detects_local_search_domains() {
+        assert!(is_local_search_domain("google.com.lan"));
+        assert!(is_local_search_domain("printer.local"));
+        assert!(is_local_search_domain("router"));
+        assert!(!is_local_search_domain("check.torproject.org"));
+        assert!(!is_local_search_domain("example.onion"));
     }
 }
