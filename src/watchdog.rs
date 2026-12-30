@@ -252,16 +252,20 @@ pub fn run(cfg: &Config, interval_secs: u64, keep_tor: bool, chaff: bool) -> Res
                     }
                 }
             }
-            // Auto-cura profunda a cada 90s ("sempre ativo"): testa se o circuito realmente
-            // carrega tráfego fim-a-fim. Se travar (queda de Wi-Fi/DHCP/bridge), renova o
-            // circuito na 1ª falha e reinicia o daemon Tor na 3ª falha seguida.
+            // Auto-cura profunda a cada 60s ("sempre ativo"): testa se o circuito realmente
+            // carrega tráfego fim-a-fim e mantém o Exit IP atualizado em `/run/ghost-status.json`.
+            // Se travar (queda de Wi-Fi/DHCP/bridge), renova o circuito na 1ª falha e reinicia
+            // o daemon Tor na 3ª falha seguida.
             let probe_due = last_deep_probe
-                .map(|t| t.elapsed() >= Duration::from_secs(90))
+                .map(|t| t.elapsed() >= Duration::from_secs(60))
                 .unwrap_or(false);
             if probe_due {
                 last_deep_probe = Some(Instant::now());
-                if crate::net::exit_ip_via_unix(&profile.socks_sock()).is_ok() {
+                if let Ok(ip) = crate::net::exit_ip_via_unix(&profile.socks_sock()) {
                     consecutive_probe_failures = 0;
+                    if daemon::is_root() && !ip.is_empty() {
+                        firewall::sync_public_status_auto(Some(&ip));
+                    }
                 } else {
                     consecutive_probe_failures += 1;
                     log(&format!(

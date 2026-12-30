@@ -33,6 +33,8 @@ pub struct PublicStatus {
     pub backend: String,
     pub allow_lan: bool,
     pub exit_ip: Option<String>,
+    #[serde(default)]
+    pub started_at: u64,
     pub updated_at: u64,
 }
 
@@ -898,6 +900,13 @@ pub fn save_public_status(backend: &str, allow_lan: bool, exit_ip: Option<&str>)
         clear_public_status();
         return;
     }
+    let now = unix_now();
+    let prev = load_public_status();
+    let started_at = prev
+        .as_ref()
+        .map(|p| if p.started_at > 0 { p.started_at } else { p.updated_at })
+        .filter(|&t| t > 0)
+        .unwrap_or(now);
     let snap = PublicStatus {
         killswitch: st.killswitch,
         transparent: st.transparent,
@@ -905,8 +914,12 @@ pub fn save_public_status(backend: &str, allow_lan: bool, exit_ip: Option<&str>)
         panic: st.panic,
         backend: backend.to_string(),
         allow_lan,
-        exit_ip: exit_ip.filter(|s| !s.is_empty()).map(|s| s.to_string()),
-        updated_at: unix_now(),
+        exit_ip: exit_ip
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| prev.and_then(|p| p.exit_ip)),
+        started_at,
+        updated_at: now,
     };
     let Ok(json) = serde_json::to_string_pretty(&snap) else { return };
     let tmp = format!("{PUBLIC_STATUS_PATH}.tmp");
@@ -959,6 +972,7 @@ mod tests {
             backend: "nftables".into(),
             allow_lan: true,
             exit_ip: Some("192.42.116.16".into()),
+            started_at: 1_699_999_000,
             updated_at: 1_700_000_000,
         };
         let raw = serde_json::to_string(&ps).unwrap();

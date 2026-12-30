@@ -122,13 +122,16 @@ fn build_status_json() -> serde_json::Value {
     } else {
         "Tor direto".to_string()
     };
-    let updated_at = pub_fw.as_ref().map(|p| p.updated_at).unwrap_or(0);
+    let started_at = pub_fw
+        .as_ref()
+        .map(|p| if p.started_at > 0 { p.started_at } else { p.updated_at })
+        .unwrap_or(0);
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let uptime_secs = if updated_at > 0 && now_unix >= updated_at {
-        now_unix - updated_at
+    let uptime_secs = if started_at > 0 && now_unix >= started_at {
+        now_unix - started_at
     } else {
         0
     };
@@ -345,6 +348,9 @@ fn handle_post(path: &str, body: &str) -> (u16, serde_json::Value) {
                     match net::exit_ip_via_tor(&socks) {
                         Ok((ip, is_tor)) => {
                             let ms = t0.elapsed().as_millis();
+                            if daemon::is_root() && !ip.is_empty() {
+                                firewall::sync_public_status_auto(Some(&ip));
+                            }
                             (
                                 200,
                                 serde_json::json!({
@@ -1175,6 +1181,10 @@ async function runProbe() {
     if (j.ok) {
       document.getElementById('probe_res').textContent =
         (j.is_tor ? 'Tor ✓ ' : 'ATENÇÃO ⚠ ') + j.latency_ms + ' ms · ' + j.exit_ip;
+      if (j.exit_ip) {
+        lastIp = j.exit_ip;
+        document.getElementById('exit_ip').textContent = j.exit_ip;
+      }
       toast(j.message, false);
     } else {
       document.getElementById('probe_res').textContent = 'falhou';
