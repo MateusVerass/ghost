@@ -11,7 +11,7 @@
 
 # ghost
 
-**OPSEC toolkit de anonimato para Linux em Rust** — sandbox de aplicações *fail-closed* via **namespaces + Landlock + seccomp-bpf** (circuito Tor exclusivo por execução, multi-navegador e **saída limpa com auto-failover**), backend **Tor / Arti (Rust)**, firewall atômico **`nftables` / `iptables`**, interface virtual **TUN (`ghost0`)**, **split-tunneling por app** (`ghost bypass`), VPN **WireGuard / AmneziaWG**, bridges **Snowflake WebRTC**, ruído anti-IA (**DAITA chaff**), integração Desktop/Waybar e painel TUI ao vivo.
+**OPSEC toolkit de anonimato para Linux em Rust** — sandbox de aplicações *fail-closed* via **namespaces + Landlock + seccomp-bpf** (circuito Tor exclusivo por execução, multi-navegador e **saída limpa com auto-failover**), backend **Tor (Conflux `latency`) / Arti (Rust)**, **cache DNS local + Content Blocker transparente (`<0,2ms`)**, firewall atômico **`nftables` / `iptables`**, **split-tunneling por app (`cgroup v2`) e por domínio (`nftables @bypass_v4`)**, VPN **WireGuard / AmneziaWG**, bridges **Snowflake WebRTC**, ruído anti-IA (**DAITA chaff**), **interface gráfica embutida (`ghost ui` + ícone no Menu de Aplicativos)** e painel TUI ao vivo.
 
 ---
 
@@ -130,13 +130,16 @@ Teclas: `N` nova identidade · `L` leak test DNS · `I` reconsultar IPs · `P` t
 
 ## Principais recursos
 
+- **Interface Gráfica Local + Menu de Aplicativos (`ghost ui` / `ghost desktop install`):** dashboard desktop moderno em `127.0.0.1:9159` (protegido contra CSRF e DNS rebinding, zero dependências pesadas) com gráfico de tráfego suavizado ao vivo, telemetria OPSEC (`BBR+FQ`, score `sysctl`), teste de latência Tor, seletor de país, DNS Blocker, Split-Tunnel visual e ícone **Ghost** direto no menu de aplicativos Linux.
+- **Cache DNS Transparente + Content Blocker (`<0,2ms`):** proxy DNS em memória na frente do `DNSPort` do Tor (`127.0.0.1:5401 → 5400`) que responde domínios cacheados em `<0,2ms`, bloqueia ads/trackers/malware (HaGeZi) e sufixos locais (`.lan`/`.local`) e corta consultas IPv6 `AAAA` no modo IPv4-only.
 - **Sandbox *fail-closed* + Seccomp-BPF (`ghost run` / `ghost browser`):** namespaces + **Landlock** + **seccomp-bpf** (bloqueia `io_uring`, `bpf`, `ptrace`, `userfaultfd`, `unshare`, módulos do kernel) + token `IsolateSOCKSAuth` único por execução. Suporta **Firefox, LibreWolf, Chromium e Brave** com perfil efêmero e `--ublock`.
 - **Saída Limpa com Auto-Failover & VPS Própria (`--clean-exit` / `ghost exit-setup`):** encadeia **`App → Tor (3 saltos) → Saída Limpa → Site`** com rotação automática se um proxy cair, ou gera em 1 comando um nó SOCKS5 próprio endurecido (`microsocks`) na sua VPS.
-- **Firewall `nftables` Nativo, Interface `TUN` & Backend `Arti`:** suporte a `firewall.backend = "nftables"` (`table inet ghost`), interface L3 `ghost0` (`sudo ghost tun up`) e backend Tor 100% em Rust (`tor.backend = "arti"`).
-- **Split-Tunneling por Processo (`sudo ghost bypass -- <app>`):** executa apenas o processo autorizado fora do Tor/kill switch via `xt_owner` (`--gid-owner ghost-bypass`) derrubando root para o seu usuário, ideal para apps UDP, bancos ou streaming.
+- **Firewall `nftables` Nativo, Interface `TUN` & Backend `Arti`:** suporte a `firewall.backend = "auto" | "nftables" | "iptables"` (`table inet ghost` dual-stack para Tor, VPN e panic), interface L3 `ghost0` (`sudo ghost tun up`) e backend Tor 100% em Rust (`tor.backend = "arti"`).
+- **Split-Tunneling por App e por Domínio (`ghost bypass` / `ghost split-tunnel`):** executa processos autorizados fora do Tor via `xt_owner` (`--gid-owner ghost-bypass`, preservando grupos suplementares do usuário), auto-sync de apps via `cgroup v2` validado por `/proc/<pid>/exe` (`bypass_apps`) e **auto-bypass por domínio** via set dinâmico `nftables @bypass_v4` (`bypass_domains`, ex.: `shodan.io`).
+- **Rotação Inteligente Anti-Bloqueio (`ghost nym --unblock [URL]`):** rotaciona circuitos Tor automaticamente até encontrar um exit IP livre de bloqueio Cloudflare/HTTP 403, com atualização periódica do Exit IP em `/run/ghost-status.json` (leitura de `ghost status` e `ghost ui` sem `sudo`).
 - **Bridges Snowflake Zero-Config (`ghost bridges enable --snowflake`):** disfarça o tráfego Tor de chamada de vídeo WebRTC sem precisar buscar nem colar linhas manuais (além de `obfs4` e `webtunnel` via `lyrebird`).
 - **Proteção Anti-IA estilo DAITA (`--chaff`):** injeta rajadas TLS com *padding* RFC 7685 aleatório pelo túnel para embaralhar *Website Fingerprinting* por tempo/volume no ISP.
-- **VPN WireGuard & AmneziaWG (`ghost vpn`):** detecta automaticamente configs **AmneziaWG** (`awg-quick`, anti-DPI) ou WireGuard padrão (`wg-quick`) com kill switch dedicado (`GHOST_VPN4/6` + `FORWARD`).
+- **VPN WireGuard & AmneziaWG (`ghost vpn`):** detecta automaticamente configs **AmneziaWG** (`awg-quick`, anti-DPI) ou WireGuard padrão (`wg-quick`) com kill switch dedicado (`nftables` / `iptables` + `FORWARD`).
 - **`ghost time-sync`, `sudo ghost panic` & `ghost desktop`:** sincronização de relógio HTTPS sobre Tor, lockdown de emergência, atalhos `.desktop` e módulo JSON para **Waybar / Polybar / XFCE**.
 - **CI/CD & Empacotamento `.deb`:** GitHub Actions com `cargo test`, `clippy`, `cargo audit`, releases automáticos e `packaging/build-deb.sh`.
 
@@ -151,9 +154,10 @@ Teclas: `N` nova identidade · `L` leak test DNS · `I` reconsultar IPs · `P` t
 | `ghost browser <firefox\|librewolf\|chromium\|brave> [--clean-exit] [--ublock]` | Navegador isolado com perfil efêmero, Landlock + seccomp-bpf e failover |
 | `ghost exit-setup <VPS_IP> [--port 1080] [--save]` | Gera script endurecido para montar sua própria saída limpa SOCKS5 |
 | `sudo ghost tun up\|down\|status` | Interface virtual L3 `ghost0` via `tun2socks` |
-| `ghost desktop install\|remove\|bar [--json]` | Atalhos `.desktop` (Browser/Panel/Panic) e indicador Waybar/Polybar |
-| `ghost dns set --block-ads --block-trackers --block-malware` · `update` · `status` | DNS Content Blocker no relay (bloqueia ads/trackers/malware em <1ms) |
-| `sudo ghost split-tunnel add\|remove\|clear <PID>` · `list` | Split-tunneling dinâmico por PID via cgroup v2 (apps já abertos) |
+| `ghost ui [--port 9159] [--no-open]` | Abre a interface gráfica local (dashboard, tráfego ao vivo, split-tunnel e DNS) |
+| `ghost desktop install\|remove\|bar [--json]` | Instala ícone **Ghost** + atalhos `.desktop` no menu de aplicativos e indicador Waybar/Polybar |
+| `ghost dns set --block-ads --block-trackers --block-malware` · `update` · `status` | Cache DNS transparente + Content Blocker (`<0,2ms` antes do Tor) |
+| `sudo ghost split-tunnel add\|remove\|clear <PID>` · `app-add\|app-remove` · `domain-add\|domain-remove` · `list` | Split-tunneling dinâmico por PID/App (`cgroup v2`) e por Domínio (`nftables @bypass_v4`) |
 | `sudo ghost lockdown on\|off` · `status` | Lockdown persistente (mantém rede travada sem apagar sessão/caches) |
 | `ghost settings export\|import <arquivo.toml>` | Exporta/importa toda a configuração de privacidade |
 | `ghost vpn rotate-key <wg.conf>` | Rotaciona a chave privada WireGuard/AmneziaWG (0600) e imprime a pública |
@@ -170,7 +174,7 @@ Teclas: `N` nova identidade · `L` leak test DNS · `I` reconsultar IPs · `P` t
 | `ghost service install\|remove\|status [--system] [--allow-lan] [--chaff] [--vpn CONF]` | Inicialização automática no boot (usuário ou sistema) |
 | `ghost persona create\|list\|start\|stop\|remove <nome>` | Gerencia identidades Tor isoladas (guards próprios) |
 | `ghost panel [--theme dark\|light\|matrix\|contrast\|retro] [--compact]` | Painel TUI interativo |
-| `ghost status` · `ghost ip` · `ghost nym` · `ghost leak` · `ghost doctor` | Estado, troca de circuito e auditoria OPSEC |
+| `ghost status` · `ghost ip` · `ghost nym [--unblock URL]` · `ghost leak` · `ghost doctor` | Estado (sem `sudo` via `/run/ghost-status.json`), rotação inteligente de circuito e auditoria OPSEC |
 | `sudo ghost mac [iface] show\|rotate\|rotate-vendor\|restore` | Rotação de endereço MAC |
 | `ghost proxies` · `ghost chain` | Validação de proxies via Tor e geração de `proxychains.conf` |
 
@@ -185,6 +189,7 @@ Arquivo `~/.config/ghost/config.toml` (criado automaticamente quando necessário
 isolate_dest = true
 max_circuit_dirtiness = 600
 conflux = true             # multipath Tor (mais banda e menor latência)
+conflux_ux = "latency"     # latency (menor TTFB p/ web) | throughput
 exit_countries = ["nl", "ch"]
 exclude_exit_countries = ["cn", "ru"]
 # clean_exit = "socks5://198.51.100.10:1080"  # saída limpa fixa opcional (anti-CAPTCHA)
@@ -197,6 +202,7 @@ snowflake = false          # true ativa WebRTC Snowflake zero-config
 allow_lan = false          # true libera RFC1918 (LAN doméstica) com kill switch
 backend = "auto"           # auto (nftables se disponível) | nftables | iptables
 bypass_apps = []           # ex.: ["opencode", "agy"] — auto-sync via cgroup v2 (/proc/PID/exe)
+bypass_domains = []        # ex.: ["shodan.io"] — auto-bypass via nftables @bypass_v4
 
 [chaff]
 enabled = false            # true mantém ruído anti-IA (DAITA) ativo no túnel
